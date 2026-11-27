@@ -197,6 +197,7 @@ const handleMeRequest = async (req, res) => {
     const responsePayload = {
       success: true,
       serverTime: now.toISOString(),
+      discordRpcClientId: (process.env.DISCORD_CLIENT_ID || "").trim(),
       driver: {
         id: String(user._id),
         name: user.name || "Unknown Driver",

@@ -9,6 +9,7 @@ import updaterRoutes from "./src/routes/updater.routes.js";
 import eventsRoutes from "./src/routes/events.routes.js";
 import newsRoutes from "./src/routes/news.routes.js";
 import telemetryRoutes from "./src/routes/telemetry.routes.js";
+import authRoutes from "./src/routes/auth.routes.js";
 import { initRedis } from "./src/config/redis.js";
 
 dotenv.config();
@@ -71,6 +72,7 @@ app.get("/health", (_req, res) => {
 });
 
 // Mount Tracker API routes
+app.use("/api/tracker/auth", authRoutes);
 app.use("/api/tracker", meRoutes);
 app.use("/api/tracker", jobsRoutes);
 app.use("/api/tracker", telemetryRoutes);
