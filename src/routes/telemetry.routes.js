@@ -10,13 +10,23 @@ import {
   getJobCheckpointState,
   saveJobCheckpointState,
 } from "../config/redis.js";
-import { resolveLocationLabel } from "../utils/cityLocator.js";
+import { resolveLocationLabel, getCitiesByGame } from "../utils/cityLocator.js";
 import { evaluateServerLiveSpeedSample } from "../services/jobProcessor.js";
 
 const router = express.Router();
 
 function formatGameFullName(gameId) {
   return String(gameId) === "2" ? "American Truck Simulator" : "Euro Truck Simulator 2";
+}
+
+function sanitizeMapId(raw, gameId) {
+  const fallback = String(gameId) === "2" ? "ats" : "ets2";
+  const cleaned = String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, "")
+    .slice(0, 32);
+  return cleaned || fallback;
 }
 
 function formatPresenceResponse(discordId, live, lastPresence) {
@@ -122,12 +132,18 @@ router.post("/telemetry/live", authTracker, async (req, res) => {
           }
         : null;
 
+    const mapId = sanitizeMapId(body.mapId, gameId);
+
     const telemetryPacket = {
       discordId,
+      truckyId: user.truckyId ? String(user.truckyId) : null,
       driverName: user.name || "Driver",
+      avatar: user.image || null,
       truckyRank: user.truckyRank || "Driver",
+      truckyRankColor: user.truckyRankColor || "#8e24aa",
       gameId,
       game: formatGameFullName(gameId),
+      mapId,
       fleetNumber: body.fleetNumber || null,
       jobCategory,
       vehicleType: body.vehicleType || (jobCategory === "coach" ? "bus" : "truck"),
@@ -280,8 +296,29 @@ router.get("/telemetry/presence/:discordId", async (req, res) => {
 });
 
 /**
+ * GET /api/tracker/telemetry/cities?gameId=1|2
+ * Public read-only SCS city coordinates served from memory (0 DB queries).
+ */
+router.get("/telemetry/cities", (req, res) => {
+  const rawGameId = String(req.query.gameId || "1").toLowerCase();
+  const gameId =
+    rawGameId === "2" || rawGameId === "ats" || rawGameId === "amtrucks"
+      ? "2"
+      : "1";
+  const cities = getCitiesByGame(gameId);
+  res.setHeader("Cache-Control", "public, max-age=3600");
+  return res.json({
+    success: true,
+    gameId,
+    count: cities.length,
+    data: cities,
+  });
+});
+
+/**
  * GET /api/tracker/telemetry/live-map
  * Retrieves all currently active drivers for nismara-logistics web live map.
+ * Supports optional filtering by `?gameId=1|2` and/or `?mapId=ets2|ats|<mod>`.
  */
 router.get("/telemetry/live-map", async (req, res) => {
   try {
@@ -293,14 +330,28 @@ router.get("/telemetry/live-map", async (req, res) => {
         ? "1"
         : null;
 
+    const rawMapId = String(req.query.mapId || "")
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, "")
+      .slice(0, 32);
+
     let activeDrivers = await getAllLiveTelemetry();
 
     if (filterGameId) {
-      activeDrivers = activeDrivers.filter((d) => d.gameId === filterGameId);
+      activeDrivers = activeDrivers.filter((d) => String(d.gameId) === filterGameId);
+    }
+
+    if (rawMapId) {
+      activeDrivers = activeDrivers.filter((d) => {
+        const driverMapId = d.mapId || (String(d.gameId) === "2" ? "ats" : "ets2");
+        return driverMapId === rawMapId;
+      });
     }
 
     return res.json({
       success: true,
+      serverTime: new Date().toISOString(),
       count: activeDrivers.length,
       data: activeDrivers,
     });

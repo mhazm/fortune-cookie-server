@@ -18,6 +18,14 @@ const IN_CITY_RADIUS_M = 1500;
 const AROUND_CITY_RADIUS_M = 7500;
 
 /**
+ * Returns the in-memory list of known SCS cities for the given gameId ("1" = ETS2, "2" = ATS).
+ */
+export function getCitiesByGame(gameId) {
+  const isAts = String(gameId) === "2" || String(gameId).toLowerCase() === "ats";
+  return isAts ? citiesData.ats || [] : citiesData.ets2 || [];
+}
+
+/**
  * Finds the nearest known SCS city for the given gameId ("1" = ETS2, "2" = ATS)
  * and world coordinates (x, z in meters).
  */
