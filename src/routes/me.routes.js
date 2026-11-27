@@ -340,6 +340,10 @@ const handleMeRequest = async (req, res) => {
         ongoingJob: ongoingJobDoc
           ? {
               jobId: String(ongoingJobDoc.jobId),
+              tracker: ongoingJobDoc.tracker || "Trucky",
+              jobCategory: ongoingJobDoc.jobCategory || "truck",
+              totalPassengers: ongoingJobDoc.totalPassengers ?? 0,
+              stops: Array.isArray(ongoingJobDoc.stops) ? ongoingJobDoc.stops : [],
               gameId: String(ongoingJobDoc.gameId || (ongoingJobDoc.game?.includes("American") ? "2" : "1")),
               game: ongoingJobDoc.game || (ongoingJobDoc.gameId === "2" ? "American Truck Simulator" : "Euro Truck Simulator 2"),
               gameMode: ongoingJobDoc.gameMode || "sp",
@@ -353,6 +357,14 @@ const handleMeRequest = async (req, res) => {
               hardcoreDisqualifyReason: ongoingJobDoc.hardcoreDisqualifyReason || "",
               checkpoint: ongoingJobDoc.checkpoint
                 ? {
+                    jobCategory: ongoingJobDoc.checkpoint.jobCategory || ongoingJobDoc.jobCategory || "truck",
+                    currentStage: ongoingJobDoc.checkpoint.currentStage ?? 0,
+                    stops: Array.isArray(ongoingJobDoc.checkpoint.stops) ? ongoingJobDoc.checkpoint.stops : [],
+                    passengerSatisfaction: ongoingJobDoc.checkpoint.passengerSatisfaction ?? 100,
+                    minPassengerSatisfaction: ongoingJobDoc.checkpoint.minPassengerSatisfaction ?? 100,
+                    averageSpeedKmh: ongoingJobDoc.checkpoint.averageSpeedKmh ?? 0,
+                    speedCompliance: ongoingJobDoc.checkpoint.speedCompliance || null,
+                    comfort: ongoingJobDoc.checkpoint.comfort || null,
                     drivenDistanceKm: ongoingJobDoc.checkpoint.drivenDistanceKm ?? 0,
                     fuelUsedLiters: ongoingJobDoc.checkpoint.fuelUsedLiters ?? 0,
                     maxSpeedKmh: ongoingJobDoc.checkpoint.maxSpeedKmh ?? 0,
@@ -377,6 +389,11 @@ const handleMeRequest = async (req, res) => {
         lastCompletedJob: lastCompletedJobDoc
           ? {
               jobId: String(lastCompletedJobDoc.jobId),
+              tracker: lastCompletedJobDoc.tracker || "Trucky",
+              jobCategory: lastCompletedJobDoc.jobCategory || "truck",
+              totalPassengers: lastCompletedJobDoc.totalPassengers ?? 0,
+              passengerSatisfaction: lastCompletedJobDoc.passengerSatisfaction ?? null,
+              stops: Array.isArray(lastCompletedJobDoc.stops) ? lastCompletedJobDoc.stops : [],
               game: lastCompletedJobDoc.game || (lastCompletedJobDoc.gameId === "2" ? "American Truck Simulator" : "Euro Truck Simulator 2"),
               sourceCity: lastCompletedJobDoc.sourceCity || "",
               destinationCity: lastCompletedJobDoc.destinationCity || "",

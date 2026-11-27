@@ -28,6 +28,10 @@ router.post("/telemetry/live", authTracker, async (req, res) => {
       truckyRank: user.truckyRank || "Driver",
       gameId: gameId,
       fleetNumber: body.fleetNumber || null,
+      jobCategory: body.jobCategory || "truck",
+      vehicleType: body.vehicleType || (body.jobCategory === "coach" ? "bus" : "truck"),
+      passengerSatisfaction:
+        body.passengerSatisfaction !== undefined ? Number(body.passengerSatisfaction) : null,
       x: Number(body.x || 0),
       y: Number(body.y || 0),
       z: Number(body.z || 0),

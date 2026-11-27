@@ -1,4 +1,14 @@
 import { getNextJobId } from "../config/db.js";
+import {
+  isCoachJob,
+  getCoachCargoKey,
+  mapJobStops,
+  calcTotalPassengers,
+  computePunctuality,
+  matchesCoachContract,
+} from "../utils/coachHelper.js";
+import { evaluateNcEventForJob } from "../utils/ncEventHelper.js";
+import { recalculateAndSaveDrivingScore } from "../utils/drivingScore.js";
 
 const NISMARA_GUILD_ID = process.env.NISMARA_GUILD_ID || "863959415702028318";
 const SYSTEM_MANAGER_ID = "NISMARA_TRACKER_SYSTEM";
@@ -21,30 +31,47 @@ function normalizeGameId(gameId) {
 }
 
 /**
- * Classifies trip speed into Real Miles, Race Miles, or Invalid Stats
- * ETS2: Real Miles <= 100 km/h, Race Miles 101 - 180 km/h, Invalid > 180 km/h
- * ATS: Real Miles <= 80 mph (~128.75 km/h), Race Miles 81 - 130 mph (~209.2 km/h), Invalid > 130 mph (~209.2 km/h)
+ * Classifies trip speed into Real Miles, Race Miles, Invalid Stats (or Coaches equivalents).
+ * Honors 20s Race Miles / 10s Invalid Stats cooldown flags from NismaraTracker when provided:
+ * - Truck ETS2: Real <= 100 km/h, Race > 100 km/h (>20s), Invalid > 180 km/h (>10s)
+ * - Truck ATS:  Real <= 130 km/h, Race > 130 km/h (>20s), Invalid > 180 km/h (>10s)
+ * - Coaches:    Real <= 110 km/h, Race > 110 km/h (>20s), Invalid > 180 km/h (>10s)
  */
-export function getSpeedCategory(maxSpeedKmh, gameId) {
-  const isAts = String(gameId) === "2" || String(gameId).toLowerCase() === "ats" || String(gameId).toLowerCase() === "amtrucks";
-  if (isAts) {
-    const speedMph = maxSpeedKmh / 1.609344;
-    if (speedMph > 130.0 || maxSpeedKmh > 209.2) {
+export function getSpeedCategory(
+  maxSpeedKmh,
+  gameId,
+  jobCategory = "truck",
+  speedCompliance = null
+) {
+  const isCoach = String(jobCategory || "truck").toLowerCase() === "coach";
+  const realLabel = isCoach ? "Coaches Real Miles" : "Real Miles";
+  const raceLabel = isCoach ? "Coaches Race Miles" : "Race Miles";
+
+  if (speedCompliance && typeof speedCompliance === "object") {
+    if (Boolean(speedCompliance.sustainedInvalidStats)) {
       return "Invalid Stats";
     }
-    if (speedMph > 80.0 || maxSpeedKmh > 128.75) {
-      return "Race Miles";
+    if (Boolean(speedCompliance.sustainedRaceMiles)) {
+      return raceLabel;
     }
-    return "Real Miles";
-  } else {
-    if (maxSpeedKmh > 180.0) {
-      return "Invalid Stats";
-    }
-    if (maxSpeedKmh > 100.0) {
-      return "Race Miles";
-    }
-    return "Real Miles";
+    return realLabel;
   }
+
+  const isAts =
+    !isCoach &&
+    (String(gameId) === "2" ||
+      String(gameId).toLowerCase() === "ats" ||
+      String(gameId).toLowerCase() === "amtrucks");
+  const realLimit = isCoach ? 110.0 : isAts ? 130.0 : 100.0;
+  const invalidLimit = 180.0;
+
+  if (maxSpeedKmh > invalidLimit) {
+    return "Invalid Stats";
+  }
+  if (maxSpeedKmh > realLimit) {
+    return raceLabel;
+  }
+  return realLabel;
 }
 
 function normalizeGameMode(serverMode) {
@@ -54,10 +81,23 @@ function normalizeGameMode(serverMode) {
   return "sp";
 }
 
-function formatMarketType(rawMarket) {
-  if (!rawMarket || typeof rawMarket !== "string") return "Freight Market";
+function formatMarketType(rawMarket, isCoach = false) {
+  if (!rawMarket || typeof rawMarket !== "string") {
+    return isCoach ? "Bus Company Job" : "Freight Market";
+  }
   const low = rawMarket.toLowerCase();
-  if (low === "quick_job" || low === "quick job") return "Quick Job";
+  if (low === "bus_company_job" || low === "bus company job" || low === "company_job") {
+    return "Bus Company Job";
+  }
+  if (low === "bus_tourist_job" || low === "bus tourist job" || low === "tourist_job") {
+    return "Bus Tourist Job";
+  }
+  if (low === "bus_quick_job" || low === "bus quick job") {
+    return "Bus Quick Job";
+  }
+  if (low === "quick_job" || low === "quick job") {
+    return isCoach ? "Bus Quick Job" : "Quick Job";
+  }
   if (low === "freight_market" || low === "freight market") return "Freight Market";
   if (low === "cargo_market" || low === "cargo market") return "Cargo Market";
   if (low === "external_contracts" || low === "external contracts") return "External Contracts";
@@ -117,15 +157,43 @@ function calcDistancePenalty(distanceKm) {
 }
 
 function calcSpeedPenalty(statsType) {
-  if (statsType === "Invalid Stats" || statsType === "invalid_stats") return 5;
-  if (statsType === "Race Miles" || statsType === "race_miles") return 2;
+  const low = String(statsType || "").toLowerCase();
+  if (low === "invalid stats" || low === "invalid_stats") return 5;
+  if (
+    low === "race miles" ||
+    low === "race_miles" ||
+    low === "coaches race miles" ||
+    low === "coaches_race_miles" ||
+    low.endsWith("race miles") ||
+    low.endsWith("_race_miles")
+  ) {
+    return 2;
+  }
   return 0;
 }
 
 /**
  * Hardcore Mode Simulation Evaluator, Hardcore Points (HP) & 5-Star Delivery Rating
+ * Supports both Freight Truck (9 cvars + mass) and ETS2 Coaches (8 cvars + satisfaction + punctuality).
  */
-function evaluateHardcore(payload, driverJob, km, massTons, fuelUsedL, vehicleDmg, trailerDmg, cargoDmg, statsType, durationSec, finesCount, isRepetitiveRoute) {
+function evaluateHardcore(
+  payload,
+  driverJob,
+  km,
+  massTons,
+  fuelUsedL,
+  vehicleDmg,
+  trailerDmg,
+  cargoDmg,
+  statsType,
+  durationSec,
+  finesCount,
+  isRepetitiveRoute,
+  options = {}
+) {
+  const isCoach = Boolean(options.isCoach);
+  const passengerSatisfaction = Number(options.passengerSatisfaction ?? 100);
+  const punctualityRate = Number(options.punctualityRate ?? 100);
   const isLate = Boolean(payload.isLate);
   const autoParkUsed = Boolean(payload.autoParkUsed);
   const warpDetected = Boolean(payload.warpDetected);
@@ -134,52 +202,72 @@ function evaluateHardcore(payload, driverJob, km, massTons, fuelUsedL, vehicleDm
   const speedingSec = Number(payload.speedingSeconds || 0);
   const hcSettings = payload.hardcoreSettings || {};
 
-  // Check 9 mandatory profile settings at finish
+  // Check mandatory profile settings at finish (8 for Coach, 9 for Truck)
   const settingsValidAtFinish = Boolean(
     hcSettings.trafficOk &&
-    hcSettings.fatigueOk &&
-    hcSettings.policeOk &&
-    hcSettings.parkingOk &&
-    hcSettings.roadEventsOk &&
-    hcSettings.rainProbOk &&
-    hcSettings.advancedCouplingOk &&
-    hcSettings.fuelSimOk &&
-    hcSettings.airBrakeOk
+      hcSettings.fatigueOk &&
+      hcSettings.policeOk &&
+      hcSettings.parkingOk &&
+      hcSettings.roadEventsOk &&
+      hcSettings.rainProbOk &&
+      (isCoach || hcSettings.advancedCouplingOk) &&
+      hcSettings.fuelSimOk &&
+      hcSettings.airBrakeOk
   );
 
   const reasons = [];
 
-  // 1. Initial State Check (Must have been eligible when job started)
   if (driverJob && driverJob.isHardcoreEligibleAtStart === false) {
-    reasons.push(driverJob.hardcoreDisqualifyReason || "Not Eligible for Hardcore at Job Start (Settings Incomplete or Mod Active)");
+    reasons.push(
+      driverJob.hardcoreDisqualifyReason ||
+        "Not Eligible for Hardcore at Job Start (Settings Incomplete or Mod Active)"
+    );
   }
 
-  // 2. Mid-trip Disqualification / Tampering Check (Client latched flag)
   if (Boolean(payload.hardcoreDisqualifiedDuringTrip)) {
-    reasons.push(payload.hardcoreMidTripReason || "Hardcore Disqualified During Trip (Settings Tampered or Violation)");
+    reasons.push(
+      payload.hardcoreMidTripReason ||
+        "Hardcore Disqualified During Trip (Settings Tampered or Violation)"
+    );
   } else if (driverJob && driverJob.hardcoreDisqualified) {
-    reasons.push(driverJob.hardcoreDisqualifyReason || "Hardcore Disqualified During Trip");
+    reasons.push(
+      driverJob.hardcoreDisqualifyReason || "Hardcore Disqualified During Trip"
+    );
   }
 
-  // 3. Finish State & Rules Check
   if (hasForbiddenMods) reasons.push("Forbidden Mod Detected");
-  if (!settingsValidAtFinish) reasons.push("Game Profile Settings Incomplete at Finish (9 Required)");
-  if (autoParkUsed) reasons.push("Auto Park / Auto Load Used");
+  if (!settingsValidAtFinish) {
+    reasons.push(
+      isCoach
+        ? "Game Profile Settings Incomplete at Finish (8 Required)"
+        : "Game Profile Settings Incomplete at Finish (9 Required)"
+    );
+  }
+  if (!isCoach && autoParkUsed) reasons.push("Auto Park / Auto Load Used");
   if (warpDetected) reasons.push("Warping / Speedhack Detected");
   if (km < 250) reasons.push("Distance < 250 km");
-  if (massTons <= 0) reasons.push("Cargo Mass is 0");
+  if (!isCoach && massTons <= 0) reasons.push("Cargo Mass is 0");
+  if (isCoach && passengerSatisfaction < 60) {
+    reasons.push(`Passenger Satisfaction < 60% (${passengerSatisfaction.toFixed(1)}%)`);
+  }
   if (fuelUsedL <= 0) reasons.push("Fuel Used is 0");
-  if (statsType !== "Real Miles") {
-    const isAts = String(driverJob?.gameId || payload.gameId) === "2" || String(driverJob?.game || "").includes("American");
-    const speedLimitStr = isAts ? "80 mph / 129 km/h" : "100 km/h";
+  const expectedRealLabel = isCoach ? "Coaches Real Miles" : "Real Miles";
+  if (statsType !== expectedRealLabel) {
+    const isAts =
+      !isCoach &&
+      (String(driverJob?.gameId || payload.gameId) === "2" ||
+        String(driverJob?.game || "").includes("American"));
+    const speedLimitStr = isCoach
+      ? "110 km/h (20s grace)"
+      : isAts
+      ? "80 mph / 130 km/h (20s grace)"
+      : "100 km/h (20s grace)";
     reasons.push(`Speed exceeded Real Miles (${statsType} > ${speedLimitStr})`);
   }
   if (isRepetitiveRoute) reasons.push("Repetitive Route within 24h");
 
   const isEligible = reasons.length === 0;
 
-  // 1. Delivery Ratings (0 to 5 Stars)
-  // Distance Stars
   let distStars = 0;
   if (km >= 1250) distStars = 5;
   else if (km >= 1000) distStars = 4;
@@ -187,16 +275,33 @@ function evaluateHardcore(payload, driverJob, km, massTons, fuelUsedL, vehicleDm
   else if (km >= 500) distStars = 2;
   else if (km >= 250) distStars = 1;
 
-  // Mass Stars
   let massStars = 0;
-  if (massTons >= 30) massStars = 5;
-  else if (massTons >= 25) massStars = 4;
-  else if (massTons >= 20) massStars = 3;
-  else if (massTons >= 15) massStars = 2;
-  else if (massTons >= 10) massStars = 1;
+  if (isCoach) {
+    if (passengerSatisfaction >= 95) massStars = 5;
+    else if (passengerSatisfaction >= 88) massStars = 4;
+    else if (passengerSatisfaction >= 78) massStars = 3;
+    else if (passengerSatisfaction >= 65) massStars = 2;
+    else if (passengerSatisfaction >= 50) massStars = 1;
+  } else {
+    if (massTons >= 30) massStars = 5;
+    else if (massTons >= 25) massStars = 4;
+    else if (massTons >= 20) massStars = 3;
+    else if (massTons >= 15) massStars = 2;
+    else if (massTons >= 10) massStars = 1;
+  }
 
-  // Damage Stars
-  const maxDmgPct = Math.max(vehicleDmg, trailerDmg, cargoDmg);
+  let punctualityStars = 5;
+  if (isCoach) {
+    if (punctualityRate >= 95) punctualityStars = 5;
+    else if (punctualityRate >= 85) punctualityStars = 4;
+    else if (punctualityRate >= 70) punctualityStars = 3;
+    else if (punctualityRate >= 50) punctualityStars = 2;
+    else punctualityStars = 1;
+  }
+
+  const maxDmgPct = isCoach
+    ? vehicleDmg
+    : Math.max(vehicleDmg, trailerDmg, cargoDmg);
   let dmgStars = 0;
   if (maxDmgPct === 0) dmgStars = 5;
   else if (maxDmgPct <= 10) dmgStars = 4;
@@ -204,13 +309,16 @@ function evaluateHardcore(payload, driverJob, km, massTons, fuelUsedL, vehicleDm
   else if (maxDmgPct <= 30) dmgStars = 2;
   else if (maxDmgPct <= 40) dmgStars = 1;
 
-  // Fuel Economy (L/100km)
   const lPer100km = km > 0 ? (fuelUsedL / km) * 100 : 38;
-  const idealFuel = (payload.gameId === "2" || payload.gameId === "ats") ? 42.0 : 38.0;
-  const fuelStarsRaw = 5.0 - ((lPer100km - idealFuel) / idealFuel);
+  const idealFuel =
+    isCoach
+      ? 32.0
+      : payload.gameId === "2" || payload.gameId === "ats"
+      ? 42.0
+      : 38.0;
+  const fuelStarsRaw = 5.0 - (lPer100km - idealFuel) / idealFuel;
   const fuelStars = Math.min(5, Math.max(0, Math.round(fuelStarsRaw)));
 
-  // Fines Stars
   let finesStars = 0;
   if (finesCount === 0) finesStars = 5;
   else if (finesCount === 1) finesStars = 4;
@@ -218,41 +326,35 @@ function evaluateHardcore(payload, driverJob, km, massTons, fuelUsedL, vehicleDm
   else if (finesCount === 3) finesStars = 2;
   else if (finesCount === 4) finesStars = 1;
 
-  // Calculate Base Rating (average of 5 categories)
-  let totalStars = Math.round((distStars + massStars + dmgStars + fuelStars + finesStars) / 5.0);
+  let totalStars = Math.round(
+    (distStars + massStars + dmgStars + fuelStars + finesStars) / 5.0
+  );
 
-  // Apply Star Penalties
   if (isLate) totalStars = Math.max(0, totalStars - 2);
   if (restOverdueMin > 30) totalStars = Math.max(0, totalStars - 2);
-  if (statsType === "Race Miles" || statsType === "Invalid Stats" || !isEligible) {
+  if (statsType !== expectedRealLabel || !isEligible) {
     totalStars = 0;
   }
 
-  // 2. Hardcore Point (HP) Calculation
-  // 0.4 * Distance + 0.35 * Mass - 0.4 * Fuel Economy - 1 * Damage Percentage - 5 * Number of Fines
   let hp = 0;
   if (isEligible) {
     const distanceBonus = 0.4 * km;
-    const massBonus = 0.35 * massTons;
+    const secondaryBonus = isCoach
+      ? 0.5 * passengerSatisfaction + 0.25 * punctualityRate
+      : 0.35 * massTons;
     const fuelCost = 0.4 * lPer100km;
     const damageCost = 1.0 * maxDmgPct;
     const finesCost = 5.0 * finesCount;
 
-    let baseBonus = distanceBonus + massBonus;
+    let baseBonus = distanceBonus + secondaryBonus;
 
-    // Penalties on base bonus
-    if (isLate) {
-      baseBonus *= 0.5; // -50%
-    }
-    if (restOverdueMin > 30) {
-      baseBonus *= 0.5; // -50%
-    }
-    // Speeding penalty: allowed up to 10% of real time duration
-    const allowedSpeedingSec = 0.10 * durationSec;
+    if (isLate) baseBonus *= 0.5;
+    if (restOverdueMin > 30) baseBonus *= 0.5;
+    const allowedSpeedingSec = 0.1 * durationSec;
     if (speedingSec > allowedSpeedingSec) {
       const excessMinutes = Math.ceil((speedingSec - allowedSpeedingSec) / 60);
-      const speedPenaltyPct = Math.min(1.0, excessMinutes * 0.05); // 5% per excess minute
-      baseBonus *= (1.0 - speedPenaltyPct);
+      const speedPenaltyPct = Math.min(1.0, excessMinutes * 0.05);
+      baseBonus *= 1.0 - speedPenaltyPct;
     }
 
     hp = Math.max(0, Math.round(baseBonus - fuelCost - damageCost - finesCost));
@@ -265,6 +367,8 @@ function evaluateHardcore(payload, driverJob, km, massTons, fuelUsedL, vehicleDm
     deliveryRating: {
       distanceStars: distStars,
       massStars: massStars,
+      satisfactionStars: isCoach ? massStars : undefined,
+      punctualityStars: isCoach ? punctualityStars : undefined,
       damageStars: dmgStars,
       fuelStars: fuelStars,
       finesStars: finesStars,
@@ -276,7 +380,8 @@ function evaluateHardcore(payload, driverJob, km, massTons, fuelUsedL, vehicleDm
       restOverdueMinutes: restOverdueMin,
       isLate,
       maxDamagePct: maxDmgPct,
-    }
+      ...(isCoach ? { passengerSatisfaction, punctualityRate } : {}),
+    },
   };
 }
 
@@ -349,19 +454,39 @@ export async function processJobStart(db, user, payload) {
   const gameId = normalizeGameId(payload.gameId);
   const gameName = mapGameName(gameId);
   const gameMode = normalizeGameMode(payload.gameMode);
-  const marketType = formatMarketType(payload.marketType);
 
-  const sourceCity = String(payload.sourceCity || "Unknown");
-  const destinationCity = String(payload.destinationCity || "Unknown");
-  const sourceCompany = String(payload.sourceCompany || "Unknown");
-  const destinationCompany = String(payload.destinationCompany || "Unknown");
-  const cargoId = String(payload.cargoId || "unknown_cargo");
-  const cargoName = String(payload.cargoName || "Freight Cargo");
-  const cargoMassTons = Math.round(Number(payload.cargoMassTons || 0));
+  const isCoach = isCoachJob({
+    jobCategory: payload.jobCategory,
+    marketType: payload.marketType,
+    cargoId: payload.cargoId,
+  });
+  const jobCategory = isCoach ? "coach" : "truck";
+  const marketType = formatMarketType(payload.marketType, isCoach);
+
+  const stops = isCoach ? mapJobStops(payload.stops) : [];
+  const totalPassengers = isCoach
+    ? calcTotalPassengers(stops) || Math.round(Number(payload.totalPassengers || 0))
+    : 0;
+  const coachRouteFingerprint = String(payload.coachRouteFingerprint || "");
+
+  const sourceCity = String(payload.sourceCity || stops[0]?.name || "Unknown");
+  const destinationCity = String(
+    payload.destinationCity || stops[stops.length - 1]?.name || "Unknown"
+  );
+  const sourceCompany = String(
+    payload.sourceCompany || (isCoach ? stops[0]?.typeName || "City" : "Unknown")
+  );
+  const destinationCompany = String(
+    payload.destinationCompany ||
+      (isCoach ? stops[stops.length - 1]?.typeName || "City" : "Unknown")
+  );
+  const cargoId = isCoach ? "Passengers" : String(payload.cargoId || "unknown_cargo");
+  const cargoName = isCoach ? "Passengers" : String(payload.cargoName || "Freight Cargo");
+  const cargoMassTons = isCoach ? 0 : Math.round(Number(payload.cargoMassTons || 0));
   const plannedDistanceKm = Math.round(Number(payload.plannedDistanceKm || 0));
 
   const vehicleBrand = String(payload.vehicleBrand || "Unknown");
-  const vehicleModel = String(payload.vehicleModel || "Truck");
+  const vehicleModel = String(payload.vehicleModel || (isCoach ? "Coach" : "Truck"));
   const vehicleInGameId = String(payload.vehicleInGameId || "");
   const requestedFleetNumber = String(payload.fleetNumber || "");
 
@@ -374,18 +499,44 @@ export async function processJobStart(db, user, payload) {
   });
 
   if (existingOngoing) {
-    // Idempotent check: if the driver reloaded a save of the EXACT same ongoing contract, return it!
-    if (
-      existingOngoing.sourceCity === sourceCity &&
-      existingOngoing.destinationCity === destinationCity &&
-      existingOngoing.cargoId === cargoId
-    ) {
+    const existingIsCoach = existingOngoing.jobCategory === "coach";
+    let isSameOngoing = false;
+
+    if (isCoach && existingIsCoach) {
+      if (
+        coachRouteFingerprint &&
+        existingOngoing.coachRouteFingerprint &&
+        coachRouteFingerprint === existingOngoing.coachRouteFingerprint
+      ) {
+        isSameOngoing = true;
+      } else {
+        const existingStopsLen = Array.isArray(existingOngoing.stops)
+          ? existingOngoing.stops.length
+          : 0;
+        isSameOngoing =
+          existingOngoing.marketType === marketType &&
+          existingOngoing.sourceCity === sourceCity &&
+          existingOngoing.destinationCity === destinationCity &&
+          existingStopsLen === stops.length &&
+          Number(existingOngoing.totalPassengers || 0) === totalPassengers;
+      }
+    } else if (!isCoach && !existingIsCoach) {
+      isSameOngoing =
+        existingOngoing.sourceCity === sourceCity &&
+        existingOngoing.destinationCity === destinationCity &&
+        existingOngoing.cargoId === cargoId;
+    }
+
+    if (isSameOngoing) {
       return {
         resumed: true,
         jobId: String(existingOngoing.jobId),
         gameId: String(existingOngoing.gameId || gameId),
         game: existingOngoing.game || gameName,
-        lockedCargoPrice: existingOngoing.lockedCargoPrice ?? 1.5,
+        jobCategory: existingOngoing.jobCategory || jobCategory,
+        totalPassengers: existingOngoing.totalPassengers || totalPassengers,
+        stops: existingOngoing.stops || stops,
+        lockedCargoPrice: existingOngoing.lockedCargoPrice ?? (isCoach ? 2.0 : 1.5),
         isSpecialContract: Boolean(existingOngoing.isSpecialContract),
         gameMode: existingOngoing.gameMode || gameMode,
         isHardcoreEligibleAtStart: existingOngoing.isHardcoreEligibleAtStart ?? true,
@@ -433,26 +584,36 @@ export async function processJobStart(db, user, payload) {
   const jobId = await getNextJobId();
   const gameIdNum = Number(gameId);
 
-  // Lookup or auto-register Cargo & update market demand
+  // Lookup or auto-register Cargo & update market demand (Silvia Coach Cargo Key parity)
+  const cargoLookupId = isCoach ? getCoachCargoKey({ marketType }) : cargoId;
   let cargo = await db.collection("cargos").findOne({
-    in_game_id: cargoId,
+    in_game_id: cargoLookupId,
     $or: [{ game_id: gameIdNum }, { game_id: gameId }],
   });
 
+  if (!cargo && isCoach) {
+    cargo = await db.collection("cargos").findOne({
+      in_game_id: "Passengers",
+      $or: [{ game_id: gameIdNum }, { game_id: gameId }],
+    });
+  }
+
   if (!cargo) {
+    const defaultPrice = isCoach ? 2.0 : 1.5;
     const nextCargoId = String(Date.now());
     const newCargoDoc = {
       id: nextCargoId,
-      name: cargoName,
-      in_game_id: cargoId,
+      name: isCoach ? marketType : cargoName,
+      in_game_id: cargoLookupId,
       game_id: gameIdNum,
       mass: cargoMassTons * 1000,
       volume: 1,
-      price_per_km: 1.5,
-      price_per_km_with_market_change: 1.5,
+      price_per_km: defaultPrice,
+      price_per_km_with_market_change: defaultPrice,
       market_demand: 0,
       job_count: 1,
-      enabled: true,
+      enabled: !isCoach,
+      category: isCoach ? "coach" : "cargo",
       createdAt: new Date(),
       updatedAt: new Date(),
     };
@@ -461,12 +622,12 @@ export async function processJobStart(db, user, payload) {
   }
 
   const lockedCargoPrice =
-    cargo.price_per_km_with_market_change ?? cargo.price_per_km ?? 1.5;
+    cargo.price_per_km_with_market_change ?? cargo.price_per_km ?? (isCoach ? 2.0 : 1.5);
 
   // Update cargo market demand (-5 per job started, down to -50)
   const oldDemand = cargo.market_demand || 0;
   const newDemand = Math.max(-50, oldDemand - 5);
-  const basePrice = cargo.price_per_km || 1.5;
+  const basePrice = cargo.price_per_km || (isCoach ? 2.0 : 1.5);
   const newPriceWithMarket =
     Math.round((basePrice + basePrice * (newDemand / 100)) * 100) / 100;
 
@@ -494,21 +655,41 @@ export async function processJobStart(db, user, payload) {
     }
   );
 
-  // Check Special Contract
+  // Check Special Contract (Truck vs Coach separated per contractCategory like Silvia)
   let isSpecialContract = false;
-  const activeContract = await db.collection("contracts").findOne({
-    guildId: NISMARA_GUILD_ID,
-    gameId: gameId,
-    isActive: true,
-  });
+  if (isCoach) {
+    const activeCoachContract = await db.collection("contracts").findOne({
+      guildId: NISMARA_GUILD_ID,
+      gameId: gameId,
+      contractCategory: "coach",
+      isActive: true,
+    });
+    if (activeCoachContract) {
+      const check = matchesCoachContract(
+        { sourceCity, destinationCity, marketType },
+        stops,
+        activeCoachContract
+      );
+      if (check.matched) {
+        isSpecialContract = true;
+      }
+    }
+  } else {
+    const activeContract = await db.collection("contracts").findOne({
+      guildId: NISMARA_GUILD_ID,
+      gameId: gameId,
+      isActive: true,
+      $or: [{ contractCategory: "truck" }, { contractCategory: { $exists: false } }],
+    });
 
-  if (activeContract && activeContract.companyName) {
-    const targetCompany = activeContract.companyName.toLowerCase();
-    if (
-      sourceCompany.toLowerCase() === targetCompany ||
-      destinationCompany.toLowerCase() === targetCompany
-    ) {
-      isSpecialContract = true;
+    if (activeContract && activeContract.companyName) {
+      const targetCompany = activeContract.companyName.toLowerCase();
+      if (
+        sourceCompany.toLowerCase() === targetCompany ||
+        destinationCompany.toLowerCase() === targetCompany
+      ) {
+        isSpecialContract = true;
+      }
     }
   }
 
@@ -536,24 +717,29 @@ export async function processJobStart(db, user, payload) {
       };
 
   const now = new Date();
-  // Validate Hardcore Simulation Eligibility at Job Start
   const hcSettings = payload.hardcoreSettings || {};
   const hasForbiddenMods = Boolean(payload.hasForbiddenMods);
   const settingsValidAtStart = Boolean(
     hcSettings.trafficOk &&
-    hcSettings.fatigueOk &&
-    hcSettings.policeOk &&
-    hcSettings.parkingOk &&
-    hcSettings.roadEventsOk &&
-    hcSettings.rainProbOk &&
-    hcSettings.advancedCouplingOk &&
-    hcSettings.fuelSimOk &&
-    hcSettings.airBrakeOk
+      hcSettings.fatigueOk &&
+      hcSettings.policeOk &&
+      hcSettings.parkingOk &&
+      hcSettings.roadEventsOk &&
+      hcSettings.rainProbOk &&
+      (isCoach || hcSettings.advancedCouplingOk) &&
+      hcSettings.fuelSimOk &&
+      hcSettings.airBrakeOk
   );
 
   const startDisqualifyReasons = [];
   if (hasForbiddenMods) startDisqualifyReasons.push("Forbidden Mod Detected at Job Start");
-  if (!settingsValidAtStart) startDisqualifyReasons.push("Game Profile Settings Incomplete at Job Start (9 Required)");
+  if (!settingsValidAtStart) {
+    startDisqualifyReasons.push(
+      isCoach
+        ? "Game Profile Settings Incomplete at Job Start (8 Required)"
+        : "Game Profile Settings Incomplete at Job Start (9 Required)"
+    );
+  }
 
   const isHardcoreEligibleAtStart = startDisqualifyReasons.length === 0;
 
@@ -563,11 +749,16 @@ export async function processJobStart(db, user, payload) {
     driverId: discordId,
     truckyId: truckyId,
     gameId: gameId,
+    tracker: "Nismara",
     status: "ongoing",
     jobStatus: "ONGOING",
     game: gameName,
     gameMode: gameMode,
     marketType: marketType,
+    jobCategory: jobCategory,
+    totalPassengers: totalPassengers,
+    stops: stops,
+    coachRouteFingerprint: coachRouteFingerprint || null,
     sourceCity: sourceCity,
     destinationCity: destinationCity,
     sourceCompany: sourceCompany,
@@ -585,14 +776,26 @@ export async function processJobStart(db, user, payload) {
     vehicleId: matchedFleet ? String(matchedFleet.id || matchedFleet._id) : null,
     vehicleRentCost: 0,
     rentPricePerKm: 0,
+    rentShareRate: 0,
     marketFuelPricePerL: 0,
     isHardcore: false,
     hardcoreRating: 0,
     isHardcoreEligibleAtStart: isHardcoreEligibleAtStart,
     hardcoreDisqualified: !isHardcoreEligibleAtStart,
-    hardcoreDisqualifyReason: isHardcoreEligibleAtStart ? null : startDisqualifyReasons.join("; "),
+    hardcoreDisqualifyReason: isHardcoreEligibleAtStart
+      ? null
+      : startDisqualifyReasons.join("; "),
     hardcoreSettingsAtStart: hcSettings,
     hasForbiddenModsAtStart: hasForbiddenMods,
+    lateDelivery: false,
+    maxSpeedKmh: 0,
+    averageSpeedKmh: 0,
+    speeding: false,
+    totalSpeedingTime: 0,
+    autoPark: false,
+    ncCost: {
+      rentShare: 0,
+    },
     discount: {
       nismaraplus: 0,
       insurance: 0,
@@ -611,7 +814,7 @@ export async function processJobStart(db, user, payload) {
   await db.collection("jobhistories").insertOne(newJobDoc);
 
   console.log(
-    `[Job Start] Job #${jobId} started by ${user.name} (${discordId}) | ${sourceCity} -> ${destinationCity} | Mode: ${gameMode} | Fleet: ${fleetDataObj.fleet_number || "Rental/None"} | Hardcore at Start: ${isHardcoreEligibleAtStart ? "YES" : "NO (" + startDisqualifyReasons.join("; ") + ")"}`
+    `[Job Start] Job #${jobId} (${jobCategory}) started by ${user.name} (${discordId}) | ${sourceCity} -> ${destinationCity} | Mode: ${gameMode} | Fleet: ${fleetDataObj.fleet_number || "Rental/None"} | Hardcore at Start: ${isHardcoreEligibleAtStart ? "YES" : "NO (" + startDisqualifyReasons.join("; ") + ")"}`
   );
 
   return {
@@ -619,12 +822,18 @@ export async function processJobStart(db, user, payload) {
     jobId: jobId,
     gameId: gameId,
     game: gameName,
+    tracker: "Nismara",
+    jobCategory: jobCategory,
+    totalPassengers: totalPassengers,
+    stops: stops,
     lockedCargoPrice: lockedCargoPrice,
     isSpecialContract: isSpecialContract,
     gameMode: gameMode,
     fleetNumber: fleetDataObj.fleet_number,
     isHardcoreEligibleAtStart: isHardcoreEligibleAtStart,
-    hardcoreDisqualifyReason: isHardcoreEligibleAtStart ? null : startDisqualifyReasons.join("; "),
+    hardcoreDisqualifyReason: isHardcoreEligibleAtStart
+      ? null
+      : startDisqualifyReasons.join("; "),
   };
 }
 
@@ -726,7 +935,35 @@ export async function processJobComplete(db, user, payload) {
   const rawTrailerDmgCost = Number(payload.trailerDamageCost ?? trailerDmg * 180);
   const rawCargoDmgCost = Number(payload.cargoDamageCost ?? cargoDmg * 300);
 
-  const cost = { rent: 0, service: 0, fuel: 0, fines: 0, total: 0 };
+  const cost = { rent: 0, rentShare: 0, service: 0, fuel: 0, fines: 0, total: 0 };
+  const isCoach = isCoachJob({
+    jobCategory: payload.jobCategory || driverJob.jobCategory,
+    marketType: driverJob.marketType,
+    cargoId: driverJob.cargoId,
+  });
+  const jobCategory = isCoach ? "coach" : "truck";
+
+  const rawStops = Array.isArray(payload.stops) && payload.stops.length > 0
+    ? payload.stops
+    : Array.isArray(driverJob.checkpoint?.stops) && driverJob.checkpoint.stops.length > 0
+    ? driverJob.checkpoint.stops
+    : driverJob.stops;
+  const stops = isCoach ? mapJobStops(rawStops) : [];
+  const totalPassengers = isCoach
+    ? calcTotalPassengers(stops) || Number(payload.totalPassengers || driverJob.totalPassengers || 0)
+    : 0;
+  const passengerSatisfaction = isCoach
+    ? Math.max(0, Math.min(100, Number(payload.passengerSatisfaction ?? driverJob.checkpoint?.passengerSatisfaction ?? 100)))
+    : null;
+  const minPassengerSatisfaction = isCoach
+    ? Math.max(0, Math.min(100, Number(payload.minPassengerSatisfaction ?? driverJob.checkpoint?.minPassengerSatisfaction ?? passengerSatisfaction)))
+    : null;
+  const punctuality = isCoach ? computePunctuality(stops) : null;
+  const comfort = payload.comfort || driverJob.checkpoint?.comfort || null;
+  const speedCompliance = payload.speedCompliance || driverJob.checkpoint?.speedCompliance || null;
+  const averageSpeedKmh = Math.round(
+    Number(payload.averageSpeedKmh ?? driverJob.checkpoint?.averageSpeedKmh ?? 0)
+  );
   const discount = { nismaraplus: 0, insurance: 0, total: 0 };
   const reward = {
     base: 0,
@@ -832,60 +1069,64 @@ export async function processJobComplete(db, user, payload) {
       rentPricePerKm = 0.5;
       cost.rent = Math.round(km * rentPricePerKm);
     } else if (usedFleet.status === "active") {
-      const newOdo = (usedFleet.odometer || 0) + km;
-      const newWearEngine = Math.min(
-        100,
-        (usedFleet.wear?.unfix_engine || 0) + (km / 500) * 0.1
-      );
-      const newWearTires = Math.min(
-        100,
-        (usedFleet.wear?.unfix_tires || 0) + (km / 200) * 0.1
-      );
-      const newWearTrans = Math.min(
-        100,
-        (usedFleet.wear?.unfix_transmission || 0) + (km / 800) * 0.1
-      );
-      const newWearBrakes = Math.min(
-        100,
-        (usedFleet.wear?.unfix_brakes || 0) + (km / 300) * 0.1
-      );
+      // Wear D1 (Silvia parity): Tires 80k, Brakes 105k, Engine 180k, Transmission 240k km (100%)
+      const engineWearAdd = (km / 180000) * 100;
+      const tiresWearAdd = (km / 80000) * 100;
+      const transWearAdd = (km / 240000) * 100;
+      const brakesWearAdd = (km / 105000) * 100;
 
-      const lastMaint = usedFleet.last_maintenance || {
-        engine: 0,
-        tires: 0,
-        transmission: 0,
-        brakes: 0,
-      };
-      const maintTargets = usedFleet.maintenance || {
-        engine: 50000,
-        tires: 20000,
-        transmission: 70000,
-        brakes: 35000,
-      };
-
-      const needsMaint =
-        newOdo - (lastMaint.engine || 0) >= maintTargets.engine ||
-        newOdo - (lastMaint.tires || 0) >= maintTargets.tires ||
-        newOdo - (lastMaint.transmission || 0) >= maintTargets.transmission ||
-        newOdo - (lastMaint.brakes || 0) >= maintTargets.brakes;
-
-      await db.collection("fleets").updateOne(
-        { _id: usedFleet._id },
-        {
-          $set: {
-            odometer: newOdo,
-            "wear.unfix_engine": newWearEngine,
-            "wear.unfix_tires": newWearTires,
-            "wear.unfix_transmission": newWearTrans,
-            "wear.unfix_brakes": newWearBrakes,
-            status: needsMaint ? "need_maintenance" : usedFleet.status,
-            maintenance_needed: needsMaint,
-            updatedAt: now,
+      await db.collection("fleets").findOneAndUpdate(
+        { _id: usedFleet._id, status: "active" },
+        [
+          {
+            $set: {
+              odometer: { $add: [{ $ifNull: ["$odometer", 0] }, km] },
+              "wear.unfix_engine": {
+                $min: [100, { $add: [{ $ifNull: ["$wear.unfix_engine", 0] }, engineWearAdd] }],
+              },
+              "wear.unfix_tires": {
+                $min: [100, { $add: [{ $ifNull: ["$wear.unfix_tires", 0] }, tiresWearAdd] }],
+              },
+              "wear.unfix_transmission": {
+                $min: [100, { $add: [{ $ifNull: ["$wear.unfix_transmission", 0] }, transWearAdd] }],
+              },
+              "wear.unfix_brakes": {
+                $min: [100, { $add: [{ $ifNull: ["$wear.unfix_brakes", 0] }, brakesWearAdd] }],
+              },
+              updatedAt: now,
+            },
           },
-        }
+          {
+            $set: {
+              maintenance_needed: {
+                $or: [
+                  { $gte: ["$odometer", { $ifNull: ["$maintenance.engine", 45000] }] },
+                  { $gte: ["$odometer", { $ifNull: ["$maintenance.tires", 20000] }] },
+                  { $gte: ["$odometer", { $ifNull: ["$maintenance.transmission", 60000] }] },
+                  { $gte: ["$odometer", { $ifNull: ["$maintenance.brakes", 35000] }] },
+                  { $gte: [{ $ifNull: ["$wear.unfix_engine", 0] }, 100] },
+                  { $gte: [{ $ifNull: ["$wear.unfix_tires", 0] }, 100] },
+                  { $gte: [{ $ifNull: ["$wear.unfix_transmission", 0] }, 100] },
+                  { $gte: [{ $ifNull: ["$wear.unfix_brakes", 0] }, 100] },
+                ],
+              },
+            },
+          },
+          {
+            $set: {
+              status: {
+                $cond: {
+                  if: "$maintenance_needed",
+                  then: "need_maintenance",
+                  else: "$status",
+                },
+              },
+            },
+          },
+        ]
       );
     }
-  } else if (driverJob.marketType === "Quick Job") {
+  } else if (driverJob.marketType === "Quick Job" || driverJob.marketType === "Bus Quick Job") {
     vehicleStatus = "Rental";
     rentPricePerKm = 0.3;
     cost.rent = Math.round(km * rentPricePerKm);
@@ -957,7 +1198,7 @@ export async function processJobComplete(db, user, payload) {
   // =========================================================================
   // 2. SPEED CLASSIFICATION & HARDCORE SIMULATION EVALUATION
   // =========================================================================
-  const statsType = getSpeedCategory(maxSpeedKmh, gameId);
+  const statsType = getSpeedCategory(maxSpeedKmh, gameId, jobCategory, speedCompliance);
 
   // Anti-Repetitive Route check (same driver, same source & destination in last 24 hours)
   const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
@@ -965,13 +1206,16 @@ export async function processJobComplete(db, user, payload) {
     driverId: discordId,
     sourceCity: driverJob.sourceCity,
     destinationCity: driverJob.destinationCity,
+    jobCategory: jobCategory,
     status: "completed",
     completedAt: { $gte: twentyFourHoursAgo },
   });
   const isRepetitiveRoute = Boolean(recentJobSameRoute);
 
-  const massTons = Number(driverJob.cargoMass || payload.cargoMassTons || 0);
+  const massTons = isCoach ? 0 : Number(driverJob.cargoMass || payload.cargoMassTons || 0);
   const finesCount = finesEvents.length;
+  const effTrailerDmg = isCoach ? 0 : trailerDmg;
+  const effCargoDmg = isCoach ? 0 : cargoDmg;
   const hcEval = evaluateHardcore(
     payload,
     driverJob,
@@ -979,23 +1223,55 @@ export async function processJobComplete(db, user, payload) {
     massTons,
     fuelUsedL,
     vehicleDmg,
-    trailerDmg,
-    cargoDmg,
+    effTrailerDmg,
+    effCargoDmg,
     statsType,
     durationSeconds,
     finesCount,
-    isRepetitiveRoute
+    isRepetitiveRoute,
+    {
+      isCoach,
+      passengerSatisfaction: passengerSatisfaction ?? 100,
+      punctualityRate: punctuality?.punctualityRate ?? 100,
+    }
   );
 
   // =========================================================================
-  // REWARD CALCULATOR (NC & Taxes)
+  // REWARD CALCULATOR (NC, Special Contracts, Multi-Event, RentShare & Taxes)
   // =========================================================================
-  const cargoPrice = Number(driverJob.lockedCargoPrice || 1.5);
+  const cargoPrice = Number(driverJob.lockedCargoPrice || (isCoach ? 2.0 : 1.5));
   const cargoRevenue = Math.round(km * cargoPrice);
   const rewardKm = Math.round(km * 0.2);
   const rewardJob = Math.round(rewardKm + cargoRevenue);
 
-  const isSpecialContract = Boolean(driverJob.isSpecialContract);
+  let isSpecialContract = Boolean(driverJob.isSpecialContract);
+  if (isCoach) {
+    const activeCoachContract = await db.collection("contracts").findOne({
+      guildId: NISMARA_GUILD_ID,
+      gameId: gameId,
+      contractCategory: "coach",
+      isActive: true,
+    });
+    if (activeCoachContract) {
+      if (!isSpecialContract) {
+        const check = matchesCoachContract(
+          {
+            sourceCity: driverJob.sourceCity,
+            destinationCity: driverJob.destinationCity,
+            marketType: driverJob.marketType,
+          },
+          stops,
+          activeCoachContract
+        );
+        if (check.matched) isSpecialContract = true;
+      }
+      const minPax = Number(activeCoachContract.minPassengers || 0);
+      if (isSpecialContract && minPax > 0 && totalPassengers < minPax) {
+        isSpecialContract = false;
+      }
+    }
+  }
+
   if (isSpecialContract) {
     reward.special = Math.round(rewardJob * 2);
     await db.collection("specialcontracthistories").insertOne({
@@ -1003,69 +1279,87 @@ export async function processJobComplete(db, user, payload) {
       driverId: discordId,
       jobId,
       gameId,
-      destination: driverJob.destinationCompany,
-      source: driverJob.sourceCompany,
+      contractCategory: jobCategory,
+      destination: isCoach ? driverJob.destinationCity : driverJob.destinationCompany,
+      source: isCoach ? driverJob.sourceCity : driverJob.sourceCompany,
       distanceKm: km,
       ncEarned: reward.special,
       revenue: Number(payload.inGameRevenue || 0),
-      cargoName: driverJob.cargoName,
-      cargoMass: driverJob.cargoMass,
-      rating: 5,
+      cargoName: isCoach ? driverJob.marketType : driverJob.cargoName,
+      cargoMass: isCoach ? 0 : driverJob.cargoMass,
+      totalPassengers: isCoach ? totalPassengers : 0,
+      rating: hcEval.deliveryRating.totalStars,
       completedAt: now,
     });
   } else {
     reward.base = Math.round(rewardJob);
   }
 
-  // Hardcore Bonus calculation
+  // Hardcore Bonus calculation (Silvia parity: >=4 -> 1.0, >=3 -> 0.6, >=2 -> 0.4, else 0.2)
   const isHardcore = hcEval.isEligible;
   const hardcoreRating = hcEval.deliveryRating.totalStars;
   if (isHardcore) {
     let bonusMult = 0.2;
-    if (hardcoreRating >= 5) bonusMult = 1.0;
-    else if (hardcoreRating >= 4) bonusMult = 0.75;
-    else if (hardcoreRating >= 3) bonusMult = 0.5;
-    else if (hardcoreRating >= 2) bonusMult = 0.25;
+    if (hardcoreRating >= 4) bonusMult = 1.0;
+    else if (hardcoreRating >= 3) bonusMult = 0.6;
+    else if (hardcoreRating >= 2) bonusMult = 0.4;
     reward.hardcore = Math.round(rewardJob * bonusMult);
   }
 
-  // Active NC Event Multiplier
-  const activeEvent = await db.collection("ncevents").findOne({
-    guildId: NISMARA_GUILD_ID,
-    isActive: true,
-    endAt: { $gt: now },
-  });
+  // Active NC Event Multiplier (Silvia multi-event + division + Driving Score Grade A/S parity)
+  const activeEvents = await db
+    .collection("ncevents")
+    .find({
+      guildId: NISMARA_GUILD_ID,
+      isActive: true,
+      endAt: { $gt: now },
+    })
+    .toArray();
 
   let isActiveEvent = false;
-  if (activeEvent) {
-    let eligible = true;
-    if (activeEvent.gameId !== "all" && String(activeEvent.gameId) !== gameId) {
-      eligible = false;
-    }
-    if (eligible && activeEvent.type !== "all") {
-      if (activeEvent.type === "TruckersMP" && gameMode !== "truckersmp") {
-        eligible = false;
-      } else if (activeEvent.type === "HaulMP" && gameMode !== "haulmp") {
-        eligible = false;
-      } else if (activeEvent.type === "Singleplayer" && gameMode !== "sp") {
-        eligible = false;
-      }
-    }
+  if (activeEvents.length > 0) {
+    const evaluation = evaluateNcEventForJob(activeEvents, {
+      gameId,
+      gameMode,
+      isCoach,
+      statsType,
+      drivingScore: user.drivingScore || null,
+    });
 
-    if (eligible) {
+    if (evaluation) {
+      const { event: matchedEvent, totalMultiplier, gradeBonusAmount: rawGradeBonus } = evaluation;
       isActiveEvent = true;
-      reward.event = Math.round(rewardJob * Number(activeEvent.multiplier || 0));
-      await db.collection("ncevents").updateOne(
-        { _id: activeEvent._id },
+      reward.event = Math.round(rewardJob * totalMultiplier);
+      const baseEventAmount = Math.round(rewardJob * evaluation.baseMultiplier);
+      const gradeBonusAmount = Math.max(0, reward.event - baseEventAmount);
+
+      const partUpd = await db.collection("ncevents").updateOne(
+        { _id: matchedEvent._id, "participants.discordId": discordId },
         {
-          $push: {
-            participants: {
-              discordId,
-              totalEarned: reward.event,
-            },
+          $inc: {
+            "participants.$.totalEarned": reward.event,
+            "participants.$.jobsCount": 1,
+            "participants.$.gradeBonusEarned": gradeBonusAmount,
           },
         }
       );
+      if (partUpd.matchedCount === 0) {
+        await db.collection("ncevents").updateOne(
+          { _id: matchedEvent._id, "participants.discordId": { $ne: discordId } },
+          {
+            $push: {
+              participants: {
+                discordId,
+                totalEarned: reward.event,
+                jobsCount: 1,
+                gradeBonusEarned: gradeBonusAmount,
+                joinedAt: now,
+              },
+            },
+          }
+        );
+      }
+      void rawGradeBonus;
     }
   }
 
@@ -1130,6 +1424,28 @@ export async function processJobComplete(db, user, payload) {
   const taxAmount = Math.round(subTotal * taxRate);
   const afterTax = subTotal - taxAmount;
 
+  // Vehicle Owner Revenue Share (Silvia parity: Rental 25%, Company 20% of afterTax; Owned 0%)
+  let rentShareRate = 0;
+  if (vehicleStatus === "Rental") {
+    rentShareRate = 0.25;
+  } else if (vehicleStatus === "Company") {
+    rentShareRate = 0.2;
+  }
+  cost.rentShare = rentShareRate > 0 ? Math.round(afterTax * rentShareRate) : 0;
+  if (cost.rentShare > 0) {
+    cost.total = Math.max(
+      0,
+      Math.round(
+        (cost.rent || 0) +
+          cost.rentShare +
+          (cost.service || 0) +
+          (cost.fuel || 0) +
+          (cost.fines || 0) -
+          (discount.total || 0)
+      )
+    );
+  }
+
   reward.total = Math.round(afterTax + reward.booster + reward.nismaraplus);
 
   let maintenancePenaltyAmount = 0;
@@ -1162,12 +1478,12 @@ export async function processJobComplete(db, user, payload) {
 
   if (isMultiplayer) {
     penalty.vehicle = calcTmpMpPenalty(vehicleDmg, 21);
-    penalty.trailer = calcTmpMpPenalty(trailerDmg, 15);
-    penalty.cargo = calcTmpMpPenalty(cargoDmg, 11);
+    penalty.trailer = isCoach ? 0 : calcTmpMpPenalty(trailerDmg, 15);
+    penalty.cargo = isCoach ? 0 : calcTmpMpPenalty(cargoDmg, 11);
   } else {
     penalty.vehicle = calcVehiclePenaltySp(vehicleDmg);
-    penalty.trailer = calcTrailerPenaltySp(trailerDmg);
-    penalty.cargo = calcCargoPenaltySp(cargoDmg);
+    penalty.trailer = isCoach ? 0 : calcTrailerPenaltySp(trailerDmg);
+    penalty.cargo = isCoach ? 0 : calcCargoPenaltySp(cargoDmg);
   }
 
   penalty.total =
@@ -1238,6 +1554,14 @@ export async function processJobComplete(db, user, payload) {
   pushHistory(reward.truckersmp, "earn", `TruckersMP bonus - Job #${jobId}`);
   pushHistory(reward.haulmp, "earn", `HaulMP bonus - Job #${jobId}`);
   pushHistory(cost.rent, "spend", `Vehicle Rental Cost - Job #${jobId}`);
+  if (cost.rentShare > 0) {
+    const sharePct = Math.round((rentShareRate || 0.25) * 100);
+    pushHistory(
+      cost.rentShare,
+      "spend",
+      `Vehicle Owner Revenue Share (${sharePct}%) - Job #${jobId}`
+    );
+  }
   pushHistory(cost.service, "spend", `Vehicle Service Cost - Job #${jobId}`);
   pushHistory(cost.fuel, "spend", `Fuel Cost - Job #${jobId}`);
   pushHistory(cost.fines, "spend", `Traffic Fines Cost - Job #${jobId}`);
@@ -1257,14 +1581,39 @@ export async function processJobComplete(db, user, payload) {
   }
 
   // Finalize `jobhistories` document
+  const speedingFlag =
+    statsType === "Race Miles" ||
+    statsType === "Coaches Race Miles" ||
+    statsType === "Invalid Stats" ||
+    Number(payload.speedingSeconds || 0) > 0;
+
   await db.collection("jobhistories").updateOne(
     { _id: driverJob._id },
     {
       $set: {
+        tracker: "Nismara",
         gameId: gameId,
         game: gameName,
         gameMode: gameMode,
         statsType: statsType,
+        jobCategory: jobCategory,
+        totalPassengers: totalPassengers,
+        stops: stops,
+        ...(isCoach
+          ? {
+              passengerSatisfaction,
+              minPassengerSatisfaction,
+              punctuality,
+            }
+          : {}),
+        ...(comfort ? { comfort } : {}),
+        ...(speedCompliance ? { speedCompliance } : {}),
+        lateDelivery: Boolean(payload.isLate),
+        maxSpeedKmh: Math.round(maxSpeedKmh),
+        averageSpeedKmh: averageSpeedKmh,
+        speeding: speedingFlag,
+        totalSpeedingTime: Math.round(Number(payload.speedingSeconds || 0)),
+        autoPark: Boolean(payload.autoParkUsed),
         jobStatus: "COMPLETED",
         status: "completed",
         distanceKm: km,
@@ -1276,8 +1625,8 @@ export async function processJobComplete(db, user, payload) {
         isHardcoreEligibleAtStart: driverJob.isHardcoreEligibleAtStart ?? true,
         hardcoreDisqualifiedDuringTrip: Boolean(
           payload.hardcoreDisqualifiedDuringTrip ||
-          driverJob.hardcoreDisqualified ||
-          driverJob.checkpoint?.hardcoreDisqualified
+            driverJob.hardcoreDisqualified ||
+            driverJob.checkpoint?.hardcoreDisqualified
         ),
         deliveryRating: hcEval.deliveryRating,
         hardcoreDisqualifyReason: hcEval.disqualifyReason,
@@ -1295,12 +1644,13 @@ export async function processJobComplete(db, user, payload) {
         })(),
         damage: {
           vehicle: vehicleDmg,
-          trailer: trailerDmg,
-          cargo: cargoDmg,
+          trailer: effTrailerDmg,
+          cargo: effCargoDmg,
         },
         vehicleStatus: vehicleStatus,
         fleet_data: fleetDataObj,
         rentPricePerKm: rentPricePerKm,
+        rentShareRate: rentShareRate,
         marketFuelPricePerL: marketFuelPricePerL,
         nc: reward,
         ncCost: cost,
@@ -1320,18 +1670,21 @@ export async function processJobComplete(db, user, payload) {
     }
   );
 
-  // Update Special Contract progress if applicable
+  // Update Special Contract progress if applicable (separated by contractCategory like Silvia)
   if (isSpecialContract) {
+    const categoryFilter = isCoach
+      ? { contractCategory: "coach" }
+      : { $or: [{ contractCategory: "truck" }, { contractCategory: { $exists: false } }] };
+    const incPayload = {
+      completedContracts: 1,
+      totalNCEarned: reward.total,
+      totalDistance: km,
+      totalMass: isCoach ? 0 : driverJob.cargoMass || 0,
+      totalPassengers: isCoach ? totalPassengers : 0,
+    };
     const upd = await db.collection("contracts").updateOne(
-      { guildId: NISMARA_GUILD_ID, gameId: gameId, isActive: true },
-      {
-        $inc: {
-          completedContracts: 1,
-          totalNCEarned: reward.total,
-          totalDistance: km,
-          totalMass: driverJob.cargoMass || 0,
-        },
-      }
+      { guildId: NISMARA_GUILD_ID, gameId: gameId, isActive: true, ...categoryFilter },
+      { $inc: incPayload }
     );
     if (upd.matchedCount > 0) {
       const contribUpd = await db.collection("contracts").updateOne(
@@ -1339,6 +1692,7 @@ export async function processJobComplete(db, user, payload) {
           guildId: NISMARA_GUILD_ID,
           gameId: gameId,
           isActive: true,
+          ...categoryFilter,
           "contributors.driverId": discordId,
         },
         {
@@ -1346,13 +1700,14 @@ export async function processJobComplete(db, user, payload) {
             "contributors.$.jobs": 1,
             "contributors.$.totalNC": reward.total,
             "contributors.$.totalDistance": km,
-            "contributors.$.totalMass": driverJob.cargoMass || 0,
+            "contributors.$.totalMass": isCoach ? 0 : driverJob.cargoMass || 0,
+            "contributors.$.totalPassengers": isCoach ? totalPassengers : 0,
           },
         }
       );
       if (contribUpd.modifiedCount === 0) {
         await db.collection("contracts").updateOne(
-          { guildId: NISMARA_GUILD_ID, gameId: gameId, isActive: true },
+          { guildId: NISMARA_GUILD_ID, gameId: gameId, isActive: true, ...categoryFilter },
           {
             $push: {
               contributors: {
@@ -1360,7 +1715,8 @@ export async function processJobComplete(db, user, payload) {
                 jobs: 1,
                 totalNC: reward.total,
                 totalDistance: km,
-                totalMass: driverJob.cargoMass || 0,
+                totalMass: isCoach ? 0 : driverJob.cargoMass || 0,
+                totalPassengers: isCoach ? totalPassengers : 0,
               },
             },
           }
@@ -1385,16 +1741,33 @@ export async function processJobComplete(db, user, payload) {
     }
   );
 
+  // Recalculate Driving Score (Silvia Opsi B Hybrid parity)
+  let drivingScore = null;
+  try {
+    drivingScore = await recalculateAndSaveDrivingScore(db, discordId);
+  } catch (dsErr) {
+    console.error("[Driving Score Error]:", dsErr.message);
+  }
+
   console.log(
-    `[Job Complete] Job #${jobId} COMPLETED by ${user.name} (${discordId}) | ${km} km | Mode: ${gameMode} | Net Revenue: ${rewardTotal} NC | XP: +${xp.total} | Hardcore: ${hcEval.isEligible ? "YES (+" + hcEval.hardcorePoints + " HP)" : "NO"}`
+    `[Job Complete] Job #${jobId} (${jobCategory}) COMPLETED by ${user.name} (${discordId}) | ${km} km | Mode: ${gameMode} | Stats: ${statsType} | Net Revenue: ${rewardTotal} NC | XP: +${xp.total} | Hardcore: ${hcEval.isEligible ? "YES (+" + hcEval.hardcorePoints + " HP)" : "NO"}`
   );
 
   return {
     jobId,
+    tracker: "Nismara",
+    jobCategory,
     gameId,
     game: gameName,
     gameMode,
     statsType,
+    totalPassengers,
+    passengerSatisfaction,
+    minPassengerSatisfaction,
+    punctuality,
+    comfort,
+    speedCompliance,
+    drivingScore,
     distanceKm: km,
     durationSeconds,
     revenue: rewardTotal,
@@ -1402,6 +1775,7 @@ export async function processJobComplete(db, user, payload) {
     newLevel: newUserLevel,
     nc: reward,
     ncCost: cost,
+    rentShareRate,
     discount,
     tax: { rate: taxRate, amount: taxAmount },
     xp,
@@ -1516,7 +1890,28 @@ export async function processJobCheckpoint(db, user, payload) {
   }
 
   const now = new Date();
+  const isCoach = (payload.jobCategory || ongoingJob.jobCategory) === "coach";
+  const mappedStops =
+    isCoach && Array.isArray(payload.stops) && payload.stops.length > 0
+      ? mapJobStops(payload.stops)
+      : ongoingJob.stops || [];
+
   const checkpointData = {
+    jobCategory: isCoach ? "coach" : ongoingJob.jobCategory || "truck",
+    currentStage: Number(payload.currentStage ?? ongoingJob.checkpoint?.currentStage ?? 0),
+    stops: mappedStops,
+    passengerSatisfaction: Number(
+      payload.passengerSatisfaction ?? ongoingJob.checkpoint?.passengerSatisfaction ?? 100
+    ),
+    minPassengerSatisfaction: Number(
+      payload.minPassengerSatisfaction ?? ongoingJob.checkpoint?.minPassengerSatisfaction ?? 100
+    ),
+    averageSpeedKmh: Math.round(
+      Number(payload.averageSpeedKmh ?? ongoingJob.checkpoint?.averageSpeedKmh ?? 0)
+    ),
+    speedCompliance:
+      payload.speedCompliance || ongoingJob.checkpoint?.speedCompliance || null,
+    comfort: payload.comfort || ongoingJob.checkpoint?.comfort || null,
     drivenDistanceKm: Math.max(0, Number(payload.drivenDistanceKm || 0)),
     fuelUsedLiters: Math.max(0, Number(payload.fuelUsedLiters || 0)),
     maxSpeedKmh: Math.max(
@@ -1539,8 +1934,10 @@ export async function processJobCheckpoint(db, user, payload) {
 
   const updateDoc = {
     $set: {
+      tracker: ongoingJob.tracker || "Nismara",
       checkpoint: checkpointData,
       updatedAt: now,
+      ...(isCoach && mappedStops.length > 0 ? { stops: mappedStops } : {}),
     },
   };
 
