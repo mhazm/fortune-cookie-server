@@ -111,7 +111,10 @@ const handleMeRequest = async (req, res) => {
         ])
         .toArray(),
       user.discordId
-        ? db.collection("jobhistories").findOne(ongoingFilter, { sort: { createdAt: -1 } })
+        ? db.collection("jobhistories").findOne(ongoingFilter, {
+            sort: { createdAt: -1 },
+            projection: { routePath: 0 },
+          })
         : Promise.resolve(null),
       cachedGuildSettings
         ? Promise.resolve(cachedGuildSettings)
@@ -123,7 +126,10 @@ const handleMeRequest = async (req, res) => {
               driverId: String(user.discordId),
               jobStatus: "COMPLETED",
             },
-            { sort: { completedAt: -1, createdAt: -1 } }
+            {
+              sort: { completedAt: -1, createdAt: -1 },
+              projection: { routePath: 0 },
+            }
           )
         : Promise.resolve(null),
     ]);

@@ -1638,14 +1638,17 @@ export async function processJobComplete(db, user, payload) {
 
   // Anti-Repetitive Route check (same driver, same source & destination in last 24 hours)
   const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
-  const recentJobSameRoute = await db.collection("jobhistories").findOne({
-    driverId: discordId,
-    sourceCity: driverJob.sourceCity,
-    destinationCity: driverJob.destinationCity,
-    jobCategory: jobCategory,
-    status: "completed",
-    completedAt: { $gte: twentyFourHoursAgo },
-  });
+  const recentJobSameRoute = await db.collection("jobhistories").findOne(
+    {
+      driverId: discordId,
+      sourceCity: driverJob.sourceCity,
+      destinationCity: driverJob.destinationCity,
+      jobCategory: jobCategory,
+      status: "completed",
+      completedAt: { $gte: twentyFourHoursAgo },
+    },
+    { projection: { _id: 1 } }
+  );
   const isRepetitiveRoute = Boolean(recentJobSameRoute);
 
   const massTons = isCoach ? 0 : Number(driverJob.cargoMass || payload.cargoMassTons || 0);
