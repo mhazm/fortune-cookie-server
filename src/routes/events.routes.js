@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { connectDB } from "../config/db.js";
+import { getCacheJson, setCacheJson } from "../config/redis.js";
 
 const router = Router();
 
@@ -13,6 +14,14 @@ const router = Router();
  */
 router.get("/", async (req, res) => {
   try {
+    const cacheKey = "cache:events:feed";
+    if (String(req.query?.fresh || "") !== "1") {
+      const cached = await getCacheJson(cacheKey);
+      if (cached) {
+        return res.json(cached);
+      }
+    }
+
     const db = await connectDB();
 
     // Query 4 event collections in parallel
@@ -131,7 +140,7 @@ router.get("/", async (req, res) => {
 
     const activeCount = feed.filter((e) => e.isActive).length;
 
-    return res.json({
+    const payload = {
       success: true,
       timestamp: new Date().toISOString(),
       summary: {
@@ -149,7 +158,9 @@ router.get("/", async (req, res) => {
         giveaways,
         ncevents,
       },
-    });
+    };
+    await setCacheJson(cacheKey, payload, 60);
+    return res.json(payload);
   } catch (err) {
     console.error("[Events API] Error fetching events:", err);
     return res.status(500).json({

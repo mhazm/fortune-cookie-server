@@ -1,5 +1,6 @@
 import express from "express";
 import { authTracker } from "../middleware/authTracker.js";
+import { invalidateDriverMeCache } from "../config/redis.js";
 import {
   processJobStart,
   processJobComplete,
@@ -16,6 +17,7 @@ const router = express.Router();
 router.post("/jobs/start", authTracker, async (req, res) => {
   try {
     const result = await processJobStart(req.db, req.driverUser, req.body || {});
+    await invalidateDriverMeCache(String(req.driverUser._id));
     return res.json({
       success: true,
       data: result,
@@ -37,6 +39,7 @@ router.post("/jobs/start", authTracker, async (req, res) => {
 router.post("/jobs/complete", authTracker, async (req, res) => {
   try {
     const result = await processJobComplete(req.db, req.driverUser, req.body || {});
+    await invalidateDriverMeCache(String(req.driverUser._id));
     return res.json({
       success: true,
       data: result,
@@ -58,6 +61,7 @@ router.post("/jobs/complete", authTracker, async (req, res) => {
 router.post("/jobs/checkpoint", authTracker, async (req, res) => {
   try {
     const result = await processJobCheckpoint(req.db, req.driverUser, req.body || {});
+    await invalidateDriverMeCache(String(req.driverUser._id));
     return res.json({
       success: true,
       data: result,
@@ -78,6 +82,7 @@ router.post("/jobs/checkpoint", authTracker, async (req, res) => {
 router.post("/jobs/cancel", authTracker, async (req, res) => {
   try {
     const result = await processJobCancel(req.db, req.driverUser, req.body || {});
+    await invalidateDriverMeCache(String(req.driverUser._id));
     return res.json({
       success: true,
       data: result,

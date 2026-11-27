@@ -1,5 +1,12 @@
+import crypto from "crypto";
+import mongoose from "mongoose";
 import { connectDB } from "../config/db.js";
-import { checkRateLimit } from "../config/redis.js";
+import {
+  checkRateLimit,
+  getCacheJson,
+  setCacheJson,
+  shouldFlushDeviceHeartbeat,
+} from "../config/redis.js";
 import { verifyClientRequestSignature } from "../utils/clientSecurity.js";
 
 function parseSemVer(v) {
@@ -117,7 +124,24 @@ export async function authTracker(req, res, next) {
       clientTag = sigResult.clientTag;
     }
 
-    const user = await db.collection("users").findOne({ trackerToken: token });
+    // Lookup authenticated user via short-lived Redis cache (15s TTL) to shield MongoDB Atlas
+    const tokenHash = crypto.createHash("sha256").update(token).digest("hex").slice(0, 32);
+    const authCacheKey = `auth:user:${tokenHash}`;
+    let user = await getCacheJson(authCacheKey);
+    if (user && user._id) {
+      try {
+        user._id = new mongoose.Types.ObjectId(String(user._id));
+      } catch {
+        user = null;
+      }
+    }
+
+    if (!user) {
+      user = await db.collection("users").findOne({ trackerToken: token });
+      if (user) {
+        await setCacheJson(authCacheKey, user, 15);
+      }
+    }
 
     if (!user) {
       await checkRateLimit(`authfail:${clientIp}`, 25, 60);
@@ -154,62 +178,75 @@ export async function authTracker(req, res, next) {
       }
     }
 
-    const now = new Date();
-    const userUpdateSet = {
-      trackerLastSync: now,
-      trackerVersion: clientVersion,
-    };
-    if (activeGame) {
-      userUpdateSet.trackerLastGame = activeGame;
-      userUpdateSet.trackerLastInGameSync = now;
-    }
+    // Throttle MongoDB Atlas heartbeat writes (max 1x / 60s per device, or immediately on game state change)
+    const shouldFlushDb = await shouldFlushDeviceHeartbeat(
+      String(user._id),
+      deviceId || "default",
+      activeGame || "",
+      clientType,
+      60
+    );
 
-    if (deviceId) {
-      const updatedDevices = existingDevices
-        .filter((d) => d && typeof d.deviceId === "string" && d.deviceId.length > 0)
-        .map((d) => ({ ...d }));
-      const idx = updatedDevices.findIndex((d) => d.deviceId === deviceId);
-
-      if (idx >= 0) {
-        const prev = updatedDevices[idx];
-        updatedDevices[idx] = {
-          ...prev,
-          deviceName: deviceName !== "Unknown PC" ? deviceName : prev.deviceName || "Unknown PC",
-          platform: deviceOs || prev.platform || "Windows",
-          clientType,
-          clientVersion,
-          lastSyncAt: now,
-          lastGame: activeGame || prev.lastGame || null,
-          activeGame: activeGame || null,
-          lastInGameSyncAt: activeGame ? now : prev.lastInGameSyncAt || null,
-        };
-      } else {
-        updatedDevices.unshift({
-          deviceId,
-          deviceName,
-          platform: deviceOs,
-          clientType,
-          clientVersion,
-          lastGame: activeGame || null,
-          activeGame: activeGame || null,
-          lastInGameSyncAt: activeGame ? now : null,
-          firstSeenAt: now,
-          lastSyncAt: now,
-          revoked: false,
-          revokedAt: null,
-        });
+    if (shouldFlushDb) {
+      const now = new Date();
+      const userUpdateSet = {
+        trackerLastSync: now,
+        trackerVersion: clientVersion,
+      };
+      if (activeGame) {
+        userUpdateSet.trackerLastGame = activeGame;
+        userUpdateSet.trackerLastInGameSync = now;
       }
 
-      updatedDevices.sort(
-        (a, b) => new Date(b.lastSyncAt || 0).getTime() - new Date(a.lastSyncAt || 0).getTime()
-      );
-      userUpdateSet.trackerDevices = updatedDevices.slice(0, 15);
-    }
+      if (deviceId) {
+        const updatedDevices = existingDevices
+          .filter((d) => d && typeof d.deviceId === "string" && d.deviceId.length > 0)
+          .map((d) => ({ ...d }));
+        const idx = updatedDevices.findIndex((d) => d.deviceId === deviceId);
 
-    // Update tracker telemetry heartbeat & device roster asynchronously
-    db.collection("users")
-      .updateOne({ _id: user._id }, { $set: userUpdateSet })
-      .catch(() => {});
+        if (idx >= 0) {
+          const prev = updatedDevices[idx];
+          updatedDevices[idx] = {
+            ...prev,
+            deviceName: deviceName !== "Unknown PC" ? deviceName : prev.deviceName || "Unknown PC",
+            platform: deviceOs || prev.platform || "Windows",
+            clientType,
+            clientVersion,
+            lastSyncAt: now,
+            lastGame: activeGame || prev.lastGame || null,
+            activeGame: activeGame || null,
+            lastInGameSyncAt: activeGame ? now : prev.lastInGameSyncAt || null,
+          };
+        } else {
+          updatedDevices.unshift({
+            deviceId,
+            deviceName,
+            platform: deviceOs,
+            clientType,
+            clientVersion,
+            lastGame: activeGame || null,
+            activeGame: activeGame || null,
+            lastInGameSyncAt: activeGame ? now : null,
+            firstSeenAt: now,
+            lastSyncAt: now,
+            revoked: false,
+            revokedAt: null,
+          });
+        }
+
+        updatedDevices.sort(
+          (a, b) => new Date(b.lastSyncAt || 0).getTime() - new Date(a.lastSyncAt || 0).getTime()
+        );
+        userUpdateSet.trackerDevices = updatedDevices.slice(0, 15);
+      }
+
+      db.collection("users")
+        .updateOne({ _id: user._id }, { $set: userUpdateSet })
+        .catch(() => {});
+
+      const updatedUserForCache = { ...user, ...userUpdateSet };
+      setCacheJson(authCacheKey, updatedUserForCache, 15).catch(() => {});
+    }
 
     const gameLog = activeGame ? ` | Game: ${activeGame}` : "";
     console.log(

@@ -230,3 +230,119 @@ export async function checkRateLimit(bucketKey, maxHits = 60, windowSeconds = 60
   };
 }
 
+/**
+ * Generic JSON cache getter (Redis primary, in-memory fallback).
+ */
+export async function getCacheJson(key) {
+  if (isRedisReady()) {
+    try {
+      const raw = await redisClient.get(key);
+      if (raw) {
+        return JSON.parse(raw);
+      }
+      return null;
+    } catch {
+      // Fallback to memory
+    }
+  }
+
+  const now = Date.now();
+  const exp = memoryKeyExpiry.get(key) || 0;
+  if (memoryStore.has(key) && exp > now) {
+    return memoryStore.get(key);
+  }
+  if (memoryStore.has(key)) {
+    memoryStore.delete(key);
+    memoryKeyExpiry.delete(key);
+  }
+  return null;
+}
+
+/**
+ * Generic JSON cache setter with TTL in seconds (Redis primary, in-memory fallback).
+ */
+export async function setCacheJson(key, value, ttlSeconds = 30) {
+  if (isRedisReady()) {
+    try {
+      await redisClient.set(key, JSON.stringify(value), "EX", ttlSeconds);
+      return true;
+    } catch {
+      // Fallback to memory
+    }
+  }
+
+  memoryStore.set(key, value);
+  memoryKeyExpiry.set(key, Date.now() + ttlSeconds * 1000);
+  return true;
+}
+
+/**
+ * Deletes one or more cache keys from Redis and memory fallback.
+ */
+export async function deleteCacheKeys(keys) {
+  const list = Array.isArray(keys) ? keys.filter(Boolean) : [keys].filter(Boolean);
+  if (list.length === 0) return;
+
+  for (const k of list) {
+    memoryStore.delete(k);
+    memoryKeyExpiry.delete(k);
+  }
+
+  if (isRedisReady()) {
+    try {
+      await redisClient.del(...list);
+    } catch {
+      // Ignore transient Redis error
+    }
+  }
+}
+
+/**
+ * Invalidates all cached /api/tracker/me variants for a driver after any state mutation.
+ */
+export async function invalidateDriverMeCache(userIdStr) {
+  if (!userIdStr) return;
+  await deleteCacheKeys([
+    `cache:me:${userIdStr}:all`,
+    `cache:me:${userIdStr}:1`,
+    `cache:me:${userIdStr}:2`,
+  ]);
+}
+
+/**
+ * Throttles MongoDB Atlas `users.updateOne` heartbeat writes to at most once per `throttleSeconds`
+ * per device, while flushing immediately whenever the active game or clientType changes.
+ */
+export async function shouldFlushDeviceHeartbeat(
+  userIdStr,
+  deviceId,
+  activeGame,
+  clientType,
+  throttleSeconds = 60
+) {
+  const key = `hb:dev:${userIdStr}:${deviceId || "default"}`;
+  const stateSig = `${clientType || "companion"}:${activeGame || "idle"}`;
+
+  if (isRedisReady()) {
+    try {
+      const prev = await redisClient.get(key);
+      if (prev === stateSig) {
+        return false;
+      }
+      await redisClient.set(key, stateSig, "EX", throttleSeconds);
+      return true;
+    } catch {
+      // Fallback to memory
+    }
+  }
+
+  const now = Date.now();
+  const exp = memoryKeyExpiry.get(key) || 0;
+  if (memoryStore.has(key) && exp > now && memoryStore.get(key) === stateSig) {
+    return false;
+  }
+  memoryStore.set(key, stateSig);
+  memoryKeyExpiry.set(key, now + throttleSeconds * 1000);
+  return true;
+}
+

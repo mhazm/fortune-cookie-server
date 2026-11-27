@@ -1,5 +1,6 @@
 import express from "express";
 import { authTracker } from "../middleware/authTracker.js";
+import { invalidateDriverMeCache } from "../config/redis.js";
 
 const router = express.Router();
 const NISMARA_GUILD_ID = process.env.NISMARA_GUILD_ID || "863959415702028318";
@@ -128,6 +129,7 @@ router.post("/pay", authTracker, async (req, res) => {
 
     const remainingPoints = Math.max(0, currentPoints - pointsToPay);
     const remainingNC = currentNC - totalCost;
+    await invalidateDriverMeCache(String(user._id));
 
     return res.json({
       success: true,
@@ -248,6 +250,7 @@ router.post("/use-ticket", authTracker, async (req, res) => {
 
     const remainingPoints = Math.max(0, currentPoints - amountToUse);
     const remainingTickets = currentSafeboxStock - amountToUse;
+    await invalidateDriverMeCache(String(user._id));
 
     return res.json({
       success: true,

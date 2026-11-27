@@ -1,5 +1,6 @@
 import express from "express";
 import { authTracker } from "../middleware/authTracker.js";
+import { getCacheJson, setCacheJson } from "../config/redis.js";
 
 const router = express.Router();
 const NISMARA_GUILD_ID = process.env.NISMARA_GUILD_ID || "863959415702028318";
@@ -8,6 +9,7 @@ const NISMARA_GUILD_ID = process.env.NISMARA_GUILD_ID || "863959415702028318";
  * GET & POST /api/tracker/me
  * Returns the authenticated driver's profile, real NC balance (`currencies`),
  * points (`points`), personal garage (`garages`), and full fleet roster (`fleets`).
+ * Backed by short-lived Redis cache (invalidated on any job/points mutation) to protect MongoDB Atlas.
  */
 const handleMeRequest = async (req, res) => {
   try {
@@ -22,6 +24,16 @@ const handleMeRequest = async (req, res) => {
         : rawGameId === "eut2" || rawGameId === "ets2" || rawGameId === "1"
         ? "1"
         : "";
+
+    const cacheKey = `cache:me:${String(user._id)}:${mappedGameId || "all"}`;
+    const forceFresh = String(req.query?.fresh || "") === "1";
+    if (!forceFresh) {
+      const cachedPayload = await getCacheJson(cacheKey);
+      if (cachedPayload) {
+        return res.json(cachedPayload);
+      }
+    }
+
     const ongoingFilter = {
       guildId: NISMARA_GUILD_ID,
       driverId: String(user.discordId),
@@ -31,7 +43,10 @@ const handleMeRequest = async (req, res) => {
       ongoingFilter.gameId = mappedGameId;
     }
 
-    const [currencyDoc, pointsDoc, garageDoc, fleetDocs, ongoingJobDoc, guildSettingsDoc, lastCompletedJobDoc] = await Promise.all([
+    const guildCacheKey = `cache:guildsettings:${NISMARA_GUILD_ID}`;
+    const cachedGuildSettings = await getCacheJson(guildCacheKey);
+
+    const [currencyDoc, pointsDoc, garageDoc, fleetDocs, ongoingJobDoc, fetchedGuildSettingsDoc, lastCompletedJobDoc] = await Promise.all([
       user.discordId
         ? db.collection("currencies").findOne({
             userId: String(user.discordId),
@@ -93,7 +108,9 @@ const handleMeRequest = async (req, res) => {
       user.discordId
         ? db.collection("jobhistories").findOne(ongoingFilter, { sort: { createdAt: -1 } })
         : Promise.resolve(null),
-      db.collection("guildsettings").findOne({ guildId: NISMARA_GUILD_ID }),
+      cachedGuildSettings
+        ? Promise.resolve(cachedGuildSettings)
+        : db.collection("guildsettings").findOne({ guildId: NISMARA_GUILD_ID }),
       user.discordId
         ? db.collection("jobhistories").findOne(
             {
@@ -105,6 +122,11 @@ const handleMeRequest = async (req, res) => {
           )
         : Promise.resolve(null),
     ]);
+
+    const guildSettingsDoc = cachedGuildSettings || fetchedGuildSettingsDoc;
+    if (!cachedGuildSettings && fetchedGuildSettingsDoc) {
+      setCacheJson(guildCacheKey, fetchedGuildSettingsDoc, 300).catch(() => {});
+    }
 
     const actualNC =
       currencyDoc && typeof currencyDoc.totalNC === "number"
@@ -146,7 +168,7 @@ const handleMeRequest = async (req, res) => {
         (!user.topManager?.expiredAt || new Date(user.topManager.expiredAt) > now)
     );
 
-    return res.json({
+    const responsePayload = {
       success: true,
       serverTime: now.toISOString(),
       driver: {
@@ -415,7 +437,11 @@ const handleMeRequest = async (req, res) => {
             }
           : null,
       },
-    });
+    };
+
+    const cacheTtlSec = req.method === "GET" ? 25 : 10;
+    setCacheJson(cacheKey, responsePayload, cacheTtlSec).catch(() => {});
+    return res.json(responsePayload);
   } catch (err) {
     console.error("[/api/tracker/me Error]:", err);
     return res.status(500).json({
