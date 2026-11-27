@@ -1,4 +1,6 @@
 import { connectDB } from "../config/db.js";
+import { checkRateLimit } from "../config/redis.js";
+import { verifyClientRequestSignature } from "../utils/clientSecurity.js";
 
 function parseSemVer(v) {
   const clean = String(v || "0.0.0").replace(/^v/i, "").trim();
@@ -19,14 +21,25 @@ function isVersionOutdated(clientVer, minVer) {
 
 /**
  * Middleware to authenticate requests from NismaraTracker plugin & Nismara Companion
- * using `Authorization: Bearer <trackerToken>` or `x-tracker-token` header.
- * Strict multi-user isolation and mandatory version gatekeeper for 24/7 production server.
+ * using `Authorization: Bearer <trackerToken>` or `x-tracker-token` header,
+ * enforced client HMAC-SHA256 request signing + replay nonce protection, and rate limiting.
  */
 export async function authTracker(req, res, next) {
   try {
+    const cfIp = String(req.headers["cf-connecting-ip"] || "").trim();
+    const clientIp = cfIp || req.ip || req.socket?.remoteAddress || "unknown";
+    const rate = await checkRateLimit(`ip:${clientIp}`, 180, 60);
+    if (!rate.allowed) {
+      return res.status(429).json({
+        success: false,
+        errorCode: "RATE_LIMITED",
+        error: "Too many requests. Please slow down.",
+      });
+    }
+
     const db = await connectDB();
 
-    const minVersion = (process.env.MIN_TRACKER_VERSION || "1.0.0").trim();
+    const minVersion = (process.env.MIN_TRACKER_VERSION || "1.0.4").trim();
     const clientVersion = (
       req.headers["x-tracker-version"] ||
       req.headers["x-plugin-version"] ||
@@ -54,20 +67,42 @@ export async function authTracker(req, res, next) {
       token = String(req.body.token || req.body.driverToken).trim();
     }
 
-    const steamIdHeader = (req.headers["x-steam-id"] || "").trim();
-
-    let user = null;
-
-    if (token.length >= 16) {
-      user = await db.collection("users").findOne({ trackerToken: token });
-    } else if (steamIdHeader.length >= 10) {
-      user = await db.collection("users").findOne({ steamId: steamIdHeader });
-    }
-
-    if (!user) {
+    if (token.length < 16) {
+      await checkRateLimit(`authfail:${clientIp}`, 25, 60);
       return res.status(401).json({
         success: false,
         error: "Invalid or missing Nismara Tracker token. Generate a token in Dashboard -> Settings.",
+      });
+    }
+
+    // Enforce HMAC-SHA256 client integrity signature + single-use nonce (anti-curl / anti-Postman)
+    const requireSignature = process.env.REQUIRE_CLIENT_SIGNATURE !== "false";
+    if (requireSignature) {
+      const sigResult = await verifyClientRequestSignature(req, token);
+      if (!sigResult.ok) {
+        const failRate = await checkRateLimit(`authfail:${clientIp}`, 25, 60);
+        if (!failRate.allowed) {
+          return res.status(429).json({
+            success: false,
+            errorCode: "TOO_MANY_AUTH_FAILURES",
+            error: "Too many unauthorized attempts. Temporarily blocked.",
+          });
+        }
+        return res.status(sigResult.status).json({
+          success: false,
+          errorCode: sigResult.errorCode,
+          error: sigResult.error,
+        });
+      }
+    }
+
+    const user = await db.collection("users").findOne({ trackerToken: token });
+
+    if (!user) {
+      await checkRateLimit(`authfail:${clientIp}`, 25, 60);
+      return res.status(401).json({
+        success: false,
+        error: "Invalid Nismara Tracker token. Verify your token in Dashboard -> Settings.",
       });
     }
 

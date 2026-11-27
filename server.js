@@ -16,17 +16,43 @@ dotenv.config();
 const app = express();
 const PORT = Number(process.env.PORT || 3100);
 
-// Trust reverse proxy headers (X-Forwarded-For / X-Forwarded-Proto) when deployed on 24/7 VPS
+// Trust reverse proxy headers (Cloudflare / Nginx X-Forwarded-For / X-Forwarded-Proto)
 app.set("trust proxy", 1);
+app.disable("x-powered-by");
 
-app.use(cors({ origin: "*" }));
-app.use(express.json({ limit: "2mb" }));
+app.use(
+  cors({
+    origin: "*",
+    allowedHeaders: [
+      "Content-Type",
+      "Authorization",
+      "x-tracker-token",
+      "x-plugin-version",
+      "x-tracker-version",
+      "x-game-id",
+      "x-steam-id",
+      "x-nismara-client",
+      "x-nismara-timestamp",
+      "x-nismara-nonce",
+      "x-nismara-signature",
+    ],
+  })
+);
+app.use(
+  express.json({
+    limit: "2mb",
+    verify: (req, _res, buf) => {
+      req.rawBody = buf;
+    },
+  })
+);
 
-// Lightweight API Request Logger
+// Lightweight API Request Logger (never logs sensitive token substrings)
 app.use((req, _res, next) => {
   if (req.url.startsWith("/api/")) {
-    const tok = req.headers["x-tracker-token"] || req.headers["authorization"] || "none";
-    console.log(`[HTTP API] ${req.method} ${req.url} (Token: ${tok.length > 10 ? tok.slice(0, 10) + "..." : tok})`);
+    const hasAuth = Boolean(req.headers["x-tracker-token"] || req.headers["authorization"]);
+    const clientTag = String(req.headers["x-nismara-client"] || "unsigned").slice(0, 32);
+    console.log(`[HTTP API] ${req.method} ${req.url} (Auth: ${hasAuth ? "yes" : "no"}, Client: ${clientTag})`);
   }
   next();
 });

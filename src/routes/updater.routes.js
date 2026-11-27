@@ -7,8 +7,8 @@ const router = express.Router();
  * @desc Public version requirements check endpoint for clients & companions
  */
 router.get("/version", (_req, res) => {
-  const minVersion = process.env.MIN_TRACKER_VERSION || "1.0.0";
-  const latestVersion = "1.0.3-beta";
+  const minVersion = process.env.MIN_TRACKER_VERSION || "1.0.4";
+  const latestVersion = "1.0.4-beta";
   res.json({
     success: true,
     minVersion,
@@ -28,8 +28,8 @@ router.get("/update.json", (req, res) => {
   const baseUrl = configuredBaseUrl || `${protocol}://${host}`;
 
   res.json({
-    version: "1.0.3-beta",
-    notes: "Nismara Companion v1.0.3-beta: Close Beta Update — Anti-crash runtime verification (#5), null JSON safe sync (#2), resumed job hydration (#3), transit warp bypass & 2D Euclidean coordinate anti-teleport (#4).",
+    version: "1.0.4-beta",
+    notes: "Nismara Companion v1.0.4-beta: Full ETS2 Coaches DLC tracking (multi-stop, passenger satisfaction, punctuality & comfort), universal speed cooldown (20s Race / 10s Invalid), full Silvia job parity, DPAPI-encrypted session vault, and HMAC-SHA256 anti-tamper API signing.",
     pub_date: new Date().toISOString(),
     platforms: {
       "windows-x86_64": {

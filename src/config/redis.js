@@ -166,3 +166,67 @@ export async function getAllLiveTelemetry() {
   return results;
 }
 
+/**
+ * Atomically records a one-time request nonce to block replay attacks.
+ * Returns true if the nonce is fresh and accepted, false if it was already used.
+ */
+export async function consumeSecurityNonce(nonce, ttlSeconds = 180) {
+  const key = `sec:nonce:${nonce}`;
+  if (isRedisReady()) {
+    try {
+      const result = await redisClient.set(key, "1", "EX", ttlSeconds, "NX");
+      return result === "OK";
+    } catch {
+      // Fallback to memory store on Redis transient failure
+    }
+  }
+
+  const now = Date.now();
+  const existingExp = memoryKeyExpiry.get(key) || 0;
+  if (memoryStore.has(key) && existingExp > now) {
+    return false;
+  }
+
+  memoryStore.set(key, "1");
+  memoryKeyExpiry.set(key, now + ttlSeconds * 1000);
+  return true;
+}
+
+/**
+ * Fixed-window rate limiter backed by Redis or in-memory fallback.
+ * Returns { allowed, count, remaining }.
+ */
+export async function checkRateLimit(bucketKey, maxHits = 60, windowSeconds = 60) {
+  const key = `sec:rl:${bucketKey}`;
+  if (isRedisReady()) {
+    try {
+      const count = await redisClient.incr(key);
+      if (count === 1) {
+        await redisClient.expire(key, windowSeconds);
+      }
+      return {
+        allowed: count <= maxHits,
+        count,
+        remaining: Math.max(0, maxHits - count),
+      };
+    } catch {
+      // Fallback to memory store
+    }
+  }
+
+  const now = Date.now();
+  const existingExp = memoryKeyExpiry.get(key) || 0;
+  let count = 1;
+  if (memoryStore.has(key) && existingExp > now) {
+    count = Number(memoryStore.get(key) || 0) + 1;
+  } else {
+    memoryKeyExpiry.set(key, now + windowSeconds * 1000);
+  }
+  memoryStore.set(key, count);
+  return {
+    allowed: count <= maxHits,
+    count,
+    remaining: Math.max(0, maxHits - count),
+  };
+}
+
