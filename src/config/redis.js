@@ -346,3 +346,152 @@ export async function shouldFlushDeviceHeartbeat(
   return true;
 }
 
+/**
+ * Retrieves an active job's authoritative checkpoint state from Redis (or memory fallback).
+ * Key: `cp:job:<jobId>`
+ */
+export async function getJobCheckpointState(jobId) {
+  if (!jobId) return null;
+  return getCacheJson(`cp:job:${String(jobId)}`);
+}
+
+/**
+ * Persists an active job's authoritative checkpoint state in Redis (default TTL 7 days).
+ * Key: `cp:job:<jobId>`
+ */
+export async function saveJobCheckpointState(jobId, stateObj, ttlSeconds = 604800) {
+  if (!jobId || !stateObj) return false;
+  return setCacheJson(`cp:job:${String(jobId)}`, stateObj, ttlSeconds);
+}
+
+/**
+ * Deletes an active job's checkpoint state after job completion or cancellation.
+ */
+export async function deleteJobCheckpointState(jobId) {
+  if (!jobId) return;
+  await deleteCacheKeys(`cp:job:${String(jobId)}`);
+}
+
+/**
+ * Retrieves live telemetry for a single driver across ETS2 ("1") and ATS ("2").
+ * Returns the freshest active packet or null if offline.
+ */
+export async function getLiveTelemetryByDriver(discordId) {
+  if (!discordId) return null;
+  const id = String(discordId);
+  const keys = [`fleet:live:1:${id}`, `fleet:live:2:${id}`];
+
+  if (isRedisReady()) {
+    try {
+      const values = await redisClient.mget(...keys);
+      const parsed = [];
+      for (const raw of values || []) {
+        if (!raw) continue;
+        try {
+          parsed.push(JSON.parse(raw));
+        } catch {}
+      }
+      if (parsed.length === 0) return null;
+      parsed.sort(
+        (a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime()
+      );
+      return parsed[0];
+    } catch {
+      // Fallback to memory
+    }
+  }
+
+  const now = Date.now();
+  const parsed = [];
+  for (const k of keys) {
+    const exp = memoryKeyExpiry.get(k) || 0;
+    if (memoryStore.has(k) && exp > now) {
+      parsed.push(memoryStore.get(k));
+    }
+  }
+  if (parsed.length === 0) return null;
+  parsed.sort(
+    (a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime()
+  );
+  return parsed[0];
+}
+
+/**
+ * Stores a driver's last-known presence & location in Redis (default TTL 7 days).
+ * Key: `driver:last_presence:<discordId>`
+ */
+export async function setDriverLastPresence(discordId, presenceObj, ttlSeconds = 604800) {
+  if (!discordId || !presenceObj) return false;
+  return setCacheJson(`driver:last_presence:${String(discordId)}`, presenceObj, ttlSeconds);
+}
+
+/**
+ * Retrieves a driver's last-known presence & location from Redis.
+ */
+export async function getDriverLastPresence(discordId) {
+  if (!discordId) return null;
+  return getCacheJson(`driver:last_presence:${String(discordId)}`);
+}
+
+/**
+ * Batch fetches live telemetry + last presence for multiple Discord IDs in one Redis MGET roundtrip.
+ * Returns a plain object keyed by discordId: `{ [id]: { live, lastPresence } }`.
+ */
+export async function getBatchDriverPresence(discordIds = []) {
+  const uniqueIds = [...new Set((discordIds || []).map((id) => String(id || "").trim()).filter(Boolean))].slice(0, 100);
+  const result = {};
+  if (uniqueIds.length === 0) return result;
+
+  if (isRedisReady()) {
+    try {
+      const keys = [];
+      for (const id of uniqueIds) {
+        keys.push(`fleet:live:1:${id}`, `fleet:live:2:${id}`, `driver:last_presence:${id}`);
+      }
+      const rawValues = await redisClient.mget(...keys);
+
+      for (let i = 0; i < uniqueIds.length; i++) {
+        const id = uniqueIds[i];
+        const live1Raw = rawValues[i * 3];
+        const live2Raw = rawValues[i * 3 + 1];
+        const lastRaw = rawValues[i * 3 + 2];
+
+        const liveCandidates = [];
+        for (const r of [live1Raw, live2Raw]) {
+          if (!r) continue;
+          try {
+            liveCandidates.push(JSON.parse(r));
+          } catch {}
+        }
+        liveCandidates.sort(
+          (a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime()
+        );
+
+        let lastPresence = null;
+        if (lastRaw) {
+          try {
+            lastPresence = JSON.parse(lastRaw);
+          } catch {}
+        }
+
+        result[id] = {
+          live: liveCandidates[0] || null,
+          lastPresence,
+        };
+      }
+      return result;
+    } catch {
+      // Fallback to memory
+    }
+  }
+
+  for (const id of uniqueIds) {
+    const [live, lastPresence] = await Promise.all([
+      getLiveTelemetryByDriver(id),
+      getDriverLastPresence(id),
+    ]);
+    result[id] = { live, lastPresence };
+  }
+  return result;
+}
+

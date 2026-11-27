@@ -1,5 +1,10 @@
 import { getNextJobId } from "../config/db.js";
 import {
+  getJobCheckpointState,
+  saveJobCheckpointState,
+  deleteJobCheckpointState,
+} from "../config/redis.js";
+import {
   isCoachJob,
   getCoachCargoKey,
   mapJobStops,
@@ -13,6 +18,325 @@ import { recalculateAndSaveDrivingScore } from "../utils/drivingScore.js";
 const NISMARA_GUILD_ID = process.env.NISMARA_GUILD_ID || "863959415702028318";
 const SYSTEM_MANAGER_ID = "NISMARA_TRACKER_SYSTEM";
 const CANCEL_PENALTY_POINTS = 5;
+const MONGO_CHECKPOINT_BACKUP_INTERVAL_MS = 15 * 60 * 1000; // 15 minutes (only while ONGOING)
+const MAX_ROUTE_PATH_POINTS = 15000;
+
+/**
+ * Sanitizes route coordinates while preserving the exact `{ x, z, spd }` format
+ * expected by existing map renderers.
+ */
+export function sanitizeRoutePoints(points) {
+  if (!Array.isArray(points) || points.length === 0) return [];
+  const out = [];
+  for (const pt of points) {
+    if (!pt || typeof pt.x !== "number" || typeof pt.z !== "number") continue;
+    if (!Number.isFinite(pt.x) || !Number.isFinite(pt.z)) continue;
+    out.push({
+      x: Math.round(pt.x),
+      z: Math.round(pt.z),
+      spd: Math.round(Number(pt.spd || 0)),
+    });
+  }
+  return out;
+}
+
+/**
+ * Merges two routePath arrays of `{ x, z, spd }`, skipping consecutive duplicate (x, z) points
+ * and capping to the most recent MAX_ROUTE_PATH_POINTS entries.
+ */
+export function mergeRoutePaths(existingPath, incomingPoints) {
+  const base = sanitizeRoutePoints(existingPath);
+  const next = sanitizeRoutePoints(incomingPoints);
+  if (next.length === 0) {
+    return base.length > MAX_ROUTE_PATH_POINTS ? base.slice(-MAX_ROUTE_PATH_POINTS) : base;
+  }
+
+  const combined = base.slice();
+  for (const pt of next) {
+    const prev = combined.length > 0 ? combined[combined.length - 1] : null;
+    if (prev && prev.x === pt.x && prev.z === pt.z) continue;
+    combined.push(pt);
+  }
+  if (combined.length > MAX_ROUTE_PATH_POINTS) {
+    return combined.slice(-MAX_ROUTE_PATH_POINTS);
+  }
+  return combined;
+}
+
+/**
+ * Monotonically merges `speedCompliance` objects using one-way anti-cheat latches.
+ * Once `sustainedRaceMiles` or `sustainedInvalidStats` becomes true, it can NEVER be reverted.
+ */
+export function mergeSpeedComplianceMonotonic(prevSc, nextSc) {
+  if (!prevSc && !nextSc) return null;
+  const p = prevSc && typeof prevSc === "object" ? prevSc : {};
+  const n = nextSc && typeof nextSc === "object" ? nextSc : {};
+
+  return {
+    sustainedRaceMiles: Boolean(p.sustainedRaceMiles || n.sustainedRaceMiles),
+    sustainedInvalidStats: Boolean(p.sustainedInvalidStats || n.sustainedInvalidStats),
+    maxRaceStreakSec: Math.max(Number(p.maxRaceStreakSec || 0), Number(n.maxRaceStreakSec || 0)),
+    maxInvalidStreakSec: Math.max(
+      Number(p.maxInvalidStreakSec || 0),
+      Number(n.maxInvalidStreakSec || 0)
+    ),
+    totalOverRaceSec: Math.max(Number(p.totalOverRaceSec || 0), Number(n.totalOverRaceSec || 0)),
+    totalOverInvalidSec: Math.max(
+      Number(p.totalOverInvalidSec || 0),
+      Number(n.totalOverInvalidSec || 0)
+    ),
+    // Server-side independent live speed monitor internal fields (preserved across merges)
+    ...(p._srvRaceStartMs !== undefined ? { _srvRaceStartMs: p._srvRaceStartMs } : {}),
+    ...(p._srvInvalidStartMs !== undefined ? { _srvInvalidStartMs: p._srvInvalidStartMs } : {}),
+    ...(p._srvLastSampleMs !== undefined ? { _srvLastSampleMs: p._srvLastSampleMs } : {}),
+  };
+}
+
+/**
+ * Strips internal `_srv*` tracking properties before returning or storing `speedCompliance` in MongoDB.
+ */
+export function cleanPublicSpeedCompliance(sc) {
+  if (!sc || typeof sc !== "object") return null;
+  return {
+    sustainedRaceMiles: Boolean(sc.sustainedRaceMiles),
+    sustainedInvalidStats: Boolean(sc.sustainedInvalidStats),
+    maxRaceStreakSec: Math.round(Number(sc.maxRaceStreakSec || 0) * 10) / 10,
+    maxInvalidStreakSec: Math.round(Number(sc.maxInvalidStreakSec || 0) * 10) / 10,
+    totalOverRaceSec: Math.round(Number(sc.totalOverRaceSec || 0) * 10) / 10,
+    totalOverInvalidSec: Math.round(Number(sc.totalOverInvalidSec || 0) * 10) / 10,
+  };
+}
+
+/**
+ * Monotonically merges traffic fines so previously recorded fines can never be removed by client tampering.
+ * Preserves repeated identical offences (e.g. two speeding tickets of the same amount).
+ */
+export function mergeFinesMonotonic(prevFines, incomingFines) {
+  const prev = Array.isArray(prevFines) ? prevFines.filter((f) => f && Number(f.amount || 0) > 0) : [];
+  const next = Array.isArray(incomingFines) ? incomingFines.filter((f) => f && Number(f.amount || 0) > 0) : [];
+
+  if (prev.length === 0) return next;
+  if (next.length === 0) return prev;
+
+  const groupByOffence = (arr) => {
+    const map = new Map();
+    for (const item of arr) {
+      const key = String(item.offence || "police_fine");
+      if (!map.has(key)) map.set(key, []);
+      map.get(key).push({ offence: key, amount: Number(item.amount || 0) });
+    }
+    return map;
+  };
+
+  const prevMap = groupByOffence(prev);
+  const nextMap = groupByOffence(next);
+  const merged = [];
+  const allKeys = new Set([...prevMap.keys(), ...nextMap.keys()]);
+
+  for (const key of allKeys) {
+    const pList = prevMap.get(key) || [];
+    const nList = nextMap.get(key) || [];
+    const pSum = pList.reduce((acc, f) => acc + f.amount, 0);
+    const nSum = nList.reduce((acc, f) => acc + f.amount, 0);
+
+    // Choose whichever list has greater total fine amount (or more offences if equal)
+    if (nSum > pSum || (nSum === pSum && nList.length >= pList.length)) {
+      merged.push(...nList);
+    } else {
+      merged.push(...pList);
+    }
+  }
+  return merged;
+}
+
+/**
+ * Monotonically merges an incoming checkpoint payload into the previous authoritative checkpoint state.
+ * Enforces one-way high-water marks (anti-cheat latch) for speed, damage, distance, fuel, fines,
+ * hardcore disqualification, and passenger satisfaction floor.
+ */
+export function mergeCheckpointMonotonic(prevState, incomingPayload, meta = {}) {
+  const prev = prevState && typeof prevState === "object" ? prevState : {};
+  const inc = incomingPayload && typeof incomingPayload === "object" ? incomingPayload : {};
+  const nowIso = meta.nowIso || new Date().toISOString();
+
+  const jobCategory = String(
+    inc.jobCategory || prev.jobCategory || meta.jobCategory || "truck"
+  ).toLowerCase();
+  const isCoach = jobCategory === "coach";
+
+  const incomingStops =
+    isCoach && Array.isArray(inc.stops) && inc.stops.length > 0
+      ? mapJobStops(inc.stops)
+      : null;
+  const stops = incomingStops || (Array.isArray(prev.stops) ? prev.stops : meta.stops || []);
+
+  const prevSat = Number(prev.passengerSatisfaction ?? 100);
+  const incSat =
+    inc.passengerSatisfaction !== undefined && inc.passengerSatisfaction !== null
+      ? Math.max(0, Math.min(100, Number(inc.passengerSatisfaction)))
+      : prevSat;
+
+  const prevMinSat = Number(prev.minPassengerSatisfaction ?? prevSat ?? 100);
+  const incMinCandidate =
+    inc.minPassengerSatisfaction !== undefined && inc.minPassengerSatisfaction !== null
+      ? Math.max(0, Math.min(100, Number(inc.minPassengerSatisfaction)))
+      : incSat;
+  const minPassengerSatisfaction = Math.max(0, Math.min(100, Math.min(prevMinSat, incMinCandidate)));
+
+  const hardcoreDisqualified = Boolean(
+    prev.hardcoreDisqualified ||
+      inc.hardcoreDisqualified ||
+      inc.hardcoreDisqualifiedDuringTrip ||
+      meta.hardcoreDisqualified
+  );
+  const hardcoreDisqualifyReason =
+    prev.hardcoreDisqualifyReason ||
+    inc.hardcoreDisqualifyReason ||
+    meta.hardcoreDisqualifyReason ||
+    (hardcoreDisqualified ? "Disqualified during driving" : "");
+
+  const incomingRoutePoints = Array.isArray(inc.newRoutePoints)
+    ? inc.newRoutePoints
+    : Array.isArray(inc.routePath)
+    ? inc.routePath
+    : [];
+
+  const mergedRoutePath = mergeRoutePaths(prev.routePath || [], incomingRoutePoints);
+
+  return {
+    jobId: String(meta.jobId || prev.jobId || inc.jobId || ""),
+    driverId: String(meta.driverId || prev.driverId || ""),
+    gameId: String(meta.gameId || prev.gameId || "1"),
+    jobCategory: isCoach ? "coach" : "truck",
+    currentStage: Math.max(
+      Number(prev.currentStage ?? 0),
+      Number(inc.currentStage ?? prev.currentStage ?? 0)
+    ),
+    stops,
+    passengerSatisfaction: incSat,
+    minPassengerSatisfaction,
+    averageSpeedKmh: Math.round(
+      Number(inc.averageSpeedKmh ?? prev.averageSpeedKmh ?? 0)
+    ),
+    speedCompliance: mergeSpeedComplianceMonotonic(prev.speedCompliance, inc.speedCompliance),
+    comfort: inc.comfort || prev.comfort || null,
+    drivenDistanceKm: Math.max(
+      0,
+      Number(prev.drivenDistanceKm || 0),
+      Number(inc.drivenDistanceKm ?? inc.distanceKm ?? 0)
+    ),
+    fuelUsedLiters: Math.max(
+      0,
+      Number(prev.fuelUsedLiters || 0),
+      Number(inc.fuelUsedLiters ?? inc.fuelUsedL ?? 0)
+    ),
+    maxSpeedKmh: Math.max(
+      0,
+      Number(prev.maxSpeedKmh || 0),
+      Number(inc.maxSpeedKmh || 0)
+    ),
+    fines: mergeFinesMonotonic(prev.fines, inc.fines),
+    accumVehicleDamage: Math.max(
+      0,
+      Number(prev.accumVehicleDamage || 0),
+      Number(inc.accumVehicleDamage || 0)
+    ),
+    accumTrailerDamage: Math.max(
+      0,
+      Number(prev.accumTrailerDamage || 0),
+      Number(inc.accumTrailerDamage || 0)
+    ),
+    accumCargoDamage: Math.max(
+      0,
+      Number(prev.accumCargoDamage || 0),
+      Number(inc.accumCargoDamage || 0)
+    ),
+    durationSeconds: Math.max(
+      0,
+      Math.round(Number(prev.durationSeconds || 0)),
+      Math.round(Number(inc.durationSeconds || 0))
+    ),
+    lastPosX: Number(inc.lastPosX ?? prev.lastPosX ?? 0),
+    lastPosY: Number(inc.lastPosY ?? prev.lastPosY ?? 0),
+    lastPosZ: Number(inc.lastPosZ ?? prev.lastPosZ ?? 0),
+    hardcoreDisqualified,
+    hardcoreDisqualifyReason,
+    routePath: mergedRoutePath,
+    startedAtMs: Number(prev.startedAtMs || meta.startedAtMs || Date.now()),
+    lastMongoBackupAt: Number(prev.lastMongoBackupAt || meta.lastMongoBackupAt || 0),
+    savedAt: nowIso,
+  };
+}
+
+/**
+ * Independent server-side speed cooldown evaluator executed on every `/api/tracker/telemetry/live` ping.
+ * Prevents client-side tampering from bypassing Race Miles (20s grace) or Invalid Stats (10s grace).
+ */
+export function evaluateServerLiveSpeedSample(
+  prevState,
+  { speedKmh = 0, gameId = "1", jobCategory = "truck", isPaused = false, nowMs = Date.now() }
+) {
+  const prev = prevState && typeof prevState === "object" ? { ...prevState } : {};
+  const spd = Math.max(0, Number(speedKmh || 0));
+  const isCoach = String(jobCategory || prev.jobCategory || "truck").toLowerCase() === "coach";
+  const isAts = String(gameId || prev.gameId || "1") === "2";
+
+  const raceLimit = isCoach ? 110 : isAts ? 130 : 100;
+  const invalidLimit = 180;
+
+  const sc = mergeSpeedComplianceMonotonic(prev.speedCompliance, null) || {
+    sustainedRaceMiles: false,
+    sustainedInvalidStats: false,
+    maxRaceStreakSec: 0,
+    maxInvalidStreakSec: 0,
+    totalOverRaceSec: 0,
+    totalOverInvalidSec: 0,
+  };
+
+  const prevSampleMs = Number(sc._srvLastSampleMs || 0);
+  const deltaSec = prevSampleMs > 0 ? Math.max(0, (nowMs - prevSampleMs) / 1000) : 0;
+  const gapTooLarge = prevSampleMs > 0 && deltaSec > 30;
+
+  if (!isPaused) {
+    if (spd > raceLimit) {
+      if (!sc._srvRaceStartMs || gapTooLarge) {
+        sc._srvRaceStartMs = nowMs;
+      } else {
+        const streakSec = (nowMs - sc._srvRaceStartMs) / 1000;
+        sc.maxRaceStreakSec = Math.max(sc.maxRaceStreakSec, streakSec);
+        sc.totalOverRaceSec += deltaSec;
+        if (streakSec >= 20) {
+          sc.sustainedRaceMiles = true;
+        }
+      }
+    } else {
+      sc._srvRaceStartMs = null;
+    }
+
+    if (spd > invalidLimit) {
+      if (!sc._srvInvalidStartMs || gapTooLarge) {
+        sc._srvInvalidStartMs = nowMs;
+      } else {
+        const streakSec = (nowMs - sc._srvInvalidStartMs) / 1000;
+        sc.maxInvalidStreakSec = Math.max(sc.maxInvalidStreakSec, streakSec);
+        sc.totalOverInvalidSec += deltaSec;
+        if (streakSec >= 10) {
+          sc.sustainedInvalidStats = true;
+        }
+      }
+    } else {
+      sc._srvInvalidStartMs = null;
+    }
+  }
+
+  sc._srvLastSampleMs = nowMs;
+
+  return {
+    ...prev,
+    maxSpeedKmh: Math.max(Number(prev.maxSpeedKmh || 0), spd),
+    speedCompliance: sc,
+  };
+}
 
 function mapGameName(gameId) {
   const g = String(gameId || "").toLowerCase();
@@ -528,6 +852,25 @@ export async function processJobStart(db, user, payload) {
     }
 
     if (isSameOngoing) {
+      const redisCp = await getJobCheckpointState(existingOngoing.jobId);
+      const mergedResumeCp = redisCp
+        ? mergeCheckpointMonotonic(
+            existingOngoing.checkpoint
+              ? { ...existingOngoing.checkpoint, routePath: existingOngoing.routePath || [] }
+              : null,
+            redisCp,
+            {
+              jobId: existingOngoing.jobId,
+              driverId: discordId,
+              gameId: String(existingOngoing.gameId || gameId),
+              jobCategory: existingOngoing.jobCategory || jobCategory,
+              stops: existingOngoing.stops || stops,
+              hardcoreDisqualified: existingOngoing.hardcoreDisqualified,
+              hardcoreDisqualifyReason: existingOngoing.hardcoreDisqualifyReason,
+            }
+          )
+        : existingOngoing.checkpoint || null;
+
       return {
         resumed: true,
         jobId: String(existingOngoing.jobId),
@@ -535,14 +878,25 @@ export async function processJobStart(db, user, payload) {
         game: existingOngoing.game || gameName,
         jobCategory: existingOngoing.jobCategory || jobCategory,
         totalPassengers: existingOngoing.totalPassengers || totalPassengers,
-        stops: existingOngoing.stops || stops,
+        stops: mergedResumeCp?.stops?.length ? mergedResumeCp.stops : existingOngoing.stops || stops,
         lockedCargoPrice: existingOngoing.lockedCargoPrice ?? (isCoach ? 2.0 : 1.5),
         isSpecialContract: Boolean(existingOngoing.isSpecialContract),
         gameMode: existingOngoing.gameMode || gameMode,
         isHardcoreEligibleAtStart: existingOngoing.isHardcoreEligibleAtStart ?? true,
-        hardcoreDisqualified: Boolean(existingOngoing.hardcoreDisqualified),
-        hardcoreDisqualifyReason: existingOngoing.hardcoreDisqualifyReason || null,
-        checkpoint: existingOngoing.checkpoint || null,
+        hardcoreDisqualified: Boolean(
+          existingOngoing.hardcoreDisqualified || mergedResumeCp?.hardcoreDisqualified
+        ),
+        hardcoreDisqualifyReason:
+          existingOngoing.hardcoreDisqualifyReason ||
+          mergedResumeCp?.hardcoreDisqualifyReason ||
+          null,
+        checkpoint: mergedResumeCp
+          ? {
+              ...mergedResumeCp,
+              speedCompliance: cleanPublicSpeedCompliance(mergedResumeCp.speedCompliance),
+              routePath: undefined,
+            }
+          : null,
       };
     }
 
@@ -560,6 +914,7 @@ export async function processJobStart(db, user, payload) {
         },
       }
     );
+    await deleteJobCheckpointState(existingOngoing.jobId);
 
     if (!existingOngoing.cancelPenaltyApplied) {
       await db.collection("pointhistories").insertOne({
@@ -813,6 +1168,32 @@ export async function processJobStart(db, user, payload) {
 
   await db.collection("jobhistories").insertOne(newJobDoc);
 
+  // Seed Redis authoritative checkpoint state immediately so checkpoints & live speed tracking need 0 MongoDB reads
+  await saveJobCheckpointState(
+    jobId,
+    mergeCheckpointMonotonic(
+      null,
+      {
+        jobCategory,
+        stops,
+        hardcoreDisqualified: !isHardcoreEligibleAtStart,
+        hardcoreDisqualifyReason: isHardcoreEligibleAtStart
+          ? ""
+          : startDisqualifyReasons.join("; "),
+      },
+      {
+        jobId,
+        driverId: discordId,
+        gameId,
+        jobCategory,
+        stops,
+        startedAtMs: now.getTime(),
+        lastMongoBackupAt: now.getTime(),
+        nowIso: now.toISOString(),
+      }
+    )
+  );
+
   console.log(
     `[Job Start] Job #${jobId} (${jobCategory}) started by ${user.name} (${discordId}) | ${sourceCity} -> ${destinationCity} | Mode: ${gameMode} | Fleet: ${fleetDataObj.fleet_number || "Rental/None"} | Hardcore at Start: ${isHardcoreEligibleAtStart ? "YES" : "NO (" + startDisqualifyReasons.join("; ") + ")"}`
   );
@@ -890,45 +1271,92 @@ export async function processJobComplete(db, user, payload) {
     payload.gameMode || driverJob.gameMode || "sp"
   );
   const isMultiplayer = gameMode === "truckersmp" || gameMode === "haulmp";
+  const isCoachPrelim = isCoachJob({
+    jobCategory: payload.jobCategory || driverJob.jobCategory,
+    marketType: driverJob.marketType,
+    cargoId: driverJob.cargoId,
+  });
+
+  // Hydrate authoritative server-side Redis checkpoint (Anti-Cheat High-Water Mark)
+  const redisCp = await getJobCheckpointState(jobId);
+  const mongoBaseCp = driverJob.checkpoint
+    ? { ...driverJob.checkpoint, routePath: driverJob.routePath || [] }
+    : { routePath: driverJob.routePath || [] };
+  const authCp = mergeCheckpointMonotonic(mongoBaseCp, redisCp || {}, {
+    jobId,
+    driverId: discordId,
+    gameId,
+    jobCategory: isCoachPrelim ? "coach" : "truck",
+    stops: driverJob.stops || [],
+    hardcoreDisqualified: driverJob.hardcoreDisqualified,
+    hardcoreDisqualifyReason: driverJob.hardcoreDisqualifyReason,
+    startedAtMs: driverJob.startedAt ? new Date(driverJob.startedAt).getTime() : now.getTime(),
+  });
+
+  // Ensure downstream evaluateHardcore sees the authoritative latched state
+  if (authCp.hardcoreDisqualified) {
+    driverJob.hardcoreDisqualified = true;
+    driverJob.hardcoreDisqualifyReason =
+      driverJob.hardcoreDisqualifyReason || authCp.hardcoreDisqualifyReason || "Disqualified during driving";
+  }
+  driverJob.checkpoint = authCp;
 
   const rawDrivenKm = Math.max(
     1,
-    Math.round(Number(payload.distanceKm || driverJob.checkpoint?.drivenDistanceKm || driverJob.plannedDistanceKm || 1))
+    Math.round(
+      Math.max(
+        Number(payload.distanceKm || 0),
+        Number(authCp.drivenDistanceKm || 0)
+      ) || Number(driverJob.plannedDistanceKm || 1)
+    )
   );
   const plannedKm = Math.max(
     0,
     Math.round(Number(driverJob.plannedDistanceKm || payload.plannedDistanceKm || 0))
   );
   const distanceCapMultiplier = Number(process.env.DISTANCE_CAP_MULTIPLIER || 1.25);
-  const maxAllowedKm = plannedKm > 0 ? Math.max(1, Math.round(plannedKm * distanceCapMultiplier)) : rawDrivenKm;
-  const km = plannedKm > 0 ? Math.min(rawDrivenKm, maxAllowedKm) : rawDrivenKm;
   const durationSeconds = Math.max(
     1,
-    Math.round(Number(payload.durationSeconds || driverJob.checkpoint?.durationSeconds || 0))
+    Math.round(
+      Math.max(
+        Number(payload.durationSeconds || 0),
+        Number(authCp.durationSeconds || 0)
+      )
+    )
   );
+  const elapsedRealSec = Math.max(
+    durationSeconds,
+    Math.round((now.getTime() - new Date(driverJob.startedAt || now).getTime()) / 1000)
+  );
+  const maxAllowedKm =
+    plannedKm > 0
+      ? Math.max(1, Math.round(plannedKm * distanceCapMultiplier))
+      : Math.max(100, Math.round(elapsedRealSec * 1.2));
+  const km = Math.min(rawDrivenKm, maxAllowedKm);
   const fuelUsedL = Math.max(
     0,
-    Number(payload.fuelUsedL ?? driverJob.checkpoint?.fuelUsedLiters ?? 0)
+    Number(payload.fuelUsedL ?? 0),
+    Number(authCp.fuelUsedLiters ?? 0)
   );
   const maxSpeedKmh = Math.max(
     Number(payload.maxSpeedKmh || 0),
-    Number(driverJob.checkpoint?.maxSpeedKmh || 0)
+    Number(authCp.maxSpeedKmh || 0)
   );
 
-  // Damage percentages (0 - 100)
-  const chkVehicleDmg = driverJob.checkpoint?.accumVehicleDamage
-    ? Math.round(driverJob.checkpoint.accumVehicleDamage * 100)
+  // Damage percentages (0 - 100) — monotonic high-water mark so client cannot lower recorded damage
+  const chkVehicleDmg = authCp.accumVehicleDamage
+    ? Math.round(authCp.accumVehicleDamage * 100)
     : 0;
-  const chkTrailerDmg = driverJob.checkpoint?.accumTrailerDamage
-    ? Math.round(driverJob.checkpoint.accumTrailerDamage * 100)
+  const chkTrailerDmg = authCp.accumTrailerDamage
+    ? Math.round(authCp.accumTrailerDamage * 100)
     : 0;
-  const chkCargoDmg = driverJob.checkpoint?.accumCargoDamage
-    ? Math.round(driverJob.checkpoint.accumCargoDamage * 100)
+  const chkCargoDmg = authCp.accumCargoDamage
+    ? Math.round(authCp.accumCargoDamage * 100)
     : 0;
 
-  const vehicleDmg = Math.max(0, Math.round(Number(payload.vehicleDamagePct ?? chkVehicleDmg)));
-  const trailerDmg = Math.max(0, Math.round(Number(payload.trailerDamagePct ?? chkTrailerDmg)));
-  const cargoDmg = Math.max(0, Math.round(Number(payload.cargoDamagePct ?? chkCargoDmg)));
+  const vehicleDmg = Math.max(0, Math.round(Number(payload.vehicleDamagePct ?? 0)), chkVehicleDmg);
+  const trailerDmg = Math.max(0, Math.round(Number(payload.trailerDamagePct ?? 0)), chkTrailerDmg);
+  const cargoDmg = Math.max(0, Math.round(Number(payload.cargoDamagePct ?? 0)), chkCargoDmg);
 
   // Estimated repair costs for service calculation (matching Trucky scale)
   const rawVehicleDmgCost = Number(payload.vehicleDamageCost ?? vehicleDmg * 250);
@@ -936,33 +1364,40 @@ export async function processJobComplete(db, user, payload) {
   const rawCargoDmgCost = Number(payload.cargoDamageCost ?? cargoDmg * 300);
 
   const cost = { rent: 0, rentShare: 0, service: 0, fuel: 0, fines: 0, total: 0 };
-  const isCoach = isCoachJob({
-    jobCategory: payload.jobCategory || driverJob.jobCategory,
-    marketType: driverJob.marketType,
-    cargoId: driverJob.cargoId,
-  });
+  const isCoach = isCoachPrelim;
   const jobCategory = isCoach ? "coach" : "truck";
 
   const rawStops = Array.isArray(payload.stops) && payload.stops.length > 0
     ? payload.stops
-    : Array.isArray(driverJob.checkpoint?.stops) && driverJob.checkpoint.stops.length > 0
-    ? driverJob.checkpoint.stops
+    : Array.isArray(authCp.stops) && authCp.stops.length > 0
+    ? authCp.stops
     : driverJob.stops;
   const stops = isCoach ? mapJobStops(rawStops) : [];
   const totalPassengers = isCoach
     ? calcTotalPassengers(stops) || Number(payload.totalPassengers || driverJob.totalPassengers || 0)
     : 0;
   const passengerSatisfaction = isCoach
-    ? Math.max(0, Math.min(100, Number(payload.passengerSatisfaction ?? driverJob.checkpoint?.passengerSatisfaction ?? 100)))
+    ? Math.max(0, Math.min(100, Number(payload.passengerSatisfaction ?? authCp.passengerSatisfaction ?? 100)))
     : null;
   const minPassengerSatisfaction = isCoach
-    ? Math.max(0, Math.min(100, Number(payload.minPassengerSatisfaction ?? driverJob.checkpoint?.minPassengerSatisfaction ?? passengerSatisfaction)))
+    ? Math.max(
+        0,
+        Math.min(
+          100,
+          Math.min(
+            Number(payload.minPassengerSatisfaction ?? passengerSatisfaction ?? 100),
+            Number(authCp.minPassengerSatisfaction ?? 100)
+          )
+        )
+      )
     : null;
   const punctuality = isCoach ? computePunctuality(stops) : null;
-  const comfort = payload.comfort || driverJob.checkpoint?.comfort || null;
-  const speedCompliance = payload.speedCompliance || driverJob.checkpoint?.speedCompliance || null;
+  const comfort = payload.comfort || authCp.comfort || null;
+  const speedCompliance = cleanPublicSpeedCompliance(
+    mergeSpeedComplianceMonotonic(authCp.speedCompliance, payload.speedCompliance)
+  );
   const averageSpeedKmh = Math.round(
-    Number(payload.averageSpeedKmh ?? driverJob.checkpoint?.averageSpeedKmh ?? 0)
+    Number(payload.averageSpeedKmh ?? authCp.averageSpeedKmh ?? 0)
   );
   const discount = { nismaraplus: 0, insurance: 0, total: 0 };
   const reward = {
@@ -1170,11 +1605,12 @@ export async function processJobComplete(db, user, payload) {
     cost.fuel = Math.round(fuelRemainingNeeded * marketFuelPricePerL);
   }
 
-  // Traffic Fines Cost (`amount / 2`)
+  // Traffic Fines Cost (`amount / 2`) — merged monotonically with Redis authoritative fines
+  const mergedFines = mergeFinesMonotonic(authCp.fines, payload.fines);
   const finesEvents = [];
-  if (Array.isArray(payload.fines) && payload.fines.length > 0) {
+  if (mergedFines.length > 0) {
     const finesMap = {};
-    for (const fine of payload.fines) {
+    for (const fine of mergedFines) {
       const offKey = String(fine.offence || "police_fine");
       const adjAmt = Math.round(Number(fine.amount || 0) / 2);
       if (adjAmt > 0) {
@@ -1632,15 +2068,17 @@ export async function processJobComplete(db, user, payload) {
         hardcoreDisqualifyReason: hcEval.disqualifyReason,
         hardcoreStats: hcEval.hardcoreStats,
         routePath: (function () {
-          const existingPath = Array.isArray(driverJob.routePath) ? driverJob.routePath : [];
+          const basePath = Array.isArray(authCp.routePath) && authCp.routePath.length > 0
+            ? authCp.routePath
+            : Array.isArray(driverJob.routePath)
+            ? driverJob.routePath
+            : [];
           const newPoints = Array.isArray(payload.newRoutePoints)
             ? payload.newRoutePoints
             : Array.isArray(payload.routePath)
             ? payload.routePath
             : [];
-          const combined = existingPath.concat(newPoints);
-          if (combined.length > 15000) return combined.slice(-15000);
-          return combined;
+          return mergeRoutePaths(basePath, newPoints);
         })(),
         damage: {
           vehicle: vehicleDmg,
@@ -1669,6 +2107,9 @@ export async function processJobComplete(db, user, payload) {
       $unset: { lockId: "", lockedAt: "" },
     }
   );
+
+  // Clean up ephemeral Redis checkpoint after final commit to MongoDB Atlas
+  await deleteJobCheckpointState(jobId);
 
   // Update Special Contract progress if applicable (separated by contractCategory like Silvia)
   if (isSpecialContract) {
@@ -1832,6 +2273,8 @@ export async function processJobCancel(db, user, payload) {
     return { canceled: false, message: "No active ONGOING job found to cancel." };
   }
 
+  await deleteJobCheckpointState(canceledJob.jobId);
+
   await db.collection("pointhistories").insertOne({
     guildId: NISMARA_GUILD_ID,
     userId: discordId,
@@ -1860,119 +2303,152 @@ export async function processJobCancel(db, user, payload) {
 }
 
 /**
- * Processes periodic / event-based job checkpointing.
- * Stores progress in `jobhistories.checkpoint` and appends sampled route coordinates to `routePath`.
+ * Processes periodic / event-based job checkpointing using a Redis-First architecture.
+ * - Normal checkpoints (every ~60s): 100% handled in Redis (`cp:job:<jobId>`, 7d TTL) with
+ *   monotonic anti-cheat high-water latches (0 MongoDB writes).
+ * - Safety backup to MongoDB Atlas: ONLY executed while a driver is actively ONGOING a job
+ *   when `payload.emergency === true` OR >= 15 minutes have elapsed since the last MongoDB backup.
  */
 export async function processJobCheckpoint(db, user, payload) {
   const discordId = String(user.discordId || "");
   const gameId = normalizeGameId(payload.gameId);
   const reqJobId = payload.jobId ? String(payload.jobId) : "";
 
-  const filter = {
-    guildId: NISMARA_GUILD_ID,
-    driverId: discordId,
-    gameId: gameId,
-    jobStatus: "ONGOING",
-  };
-  if (reqJobId) {
-    filter.jobId = reqJobId;
-  }
-
-  const ongoingJob = await db
-    .collection("jobhistories")
-    .findOne(filter, { sort: { createdAt: -1 } });
-
-  if (!ongoingJob) {
-    return {
-      saved: false,
-      message: "No active ONGOING job found for checkpoint.",
-    };
-  }
-
   const now = new Date();
-  const isCoach = (payload.jobCategory || ongoingJob.jobCategory) === "coach";
-  const mappedStops =
-    isCoach && Array.isArray(payload.stops) && payload.stops.length > 0
-      ? mapJobStops(payload.stops)
-      : ongoingJob.stops || [];
+  const nowMs = now.getTime();
 
-  const checkpointData = {
-    jobCategory: isCoach ? "coach" : ongoingJob.jobCategory || "truck",
-    currentStage: Number(payload.currentStage ?? ongoingJob.checkpoint?.currentStage ?? 0),
-    stops: mappedStops,
-    passengerSatisfaction: Number(
-      payload.passengerSatisfaction ?? ongoingJob.checkpoint?.passengerSatisfaction ?? 100
-    ),
-    minPassengerSatisfaction: Number(
-      payload.minPassengerSatisfaction ?? ongoingJob.checkpoint?.minPassengerSatisfaction ?? 100
-    ),
-    averageSpeedKmh: Math.round(
-      Number(payload.averageSpeedKmh ?? ongoingJob.checkpoint?.averageSpeedKmh ?? 0)
-    ),
-    speedCompliance:
-      payload.speedCompliance || ongoingJob.checkpoint?.speedCompliance || null,
-    comfort: payload.comfort || ongoingJob.checkpoint?.comfort || null,
-    drivenDistanceKm: Math.max(0, Number(payload.drivenDistanceKm || 0)),
-    fuelUsedLiters: Math.max(0, Number(payload.fuelUsedLiters || 0)),
-    maxSpeedKmh: Math.max(
-      Number(payload.maxSpeedKmh || 0),
-      Number(ongoingJob.checkpoint?.maxSpeedKmh || 0)
-    ),
-    fines: Array.isArray(payload.fines) ? payload.fines : ongoingJob.checkpoint?.fines || [],
-    accumVehicleDamage: Math.max(0, Number(payload.accumVehicleDamage || 0)),
-    accumTrailerDamage: Math.max(0, Number(payload.accumTrailerDamage || 0)),
-    accumCargoDamage: Math.max(0, Number(payload.accumCargoDamage || 0)),
-    durationSeconds: Math.max(0, Math.round(Number(payload.durationSeconds || 0))),
-    lastPosX: Number(payload.lastPosX || 0),
-    lastPosY: Number(payload.lastPosY || 0),
-    lastPosZ: Number(payload.lastPosZ || 0),
-    hardcoreDisqualified: Boolean(payload.hardcoreDisqualified || ongoingJob.hardcoreDisqualified),
-    hardcoreDisqualifyReason:
-      payload.hardcoreDisqualifyReason || ongoingJob.hardcoreDisqualifyReason || "",
-    savedAt: now,
-  };
-
-  const updateDoc = {
-    $set: {
-      tracker: ongoingJob.tracker || "Nismara",
-      checkpoint: checkpointData,
-      updatedAt: now,
-      ...(isCoach && mappedStops.length > 0 ? { stops: mappedStops } : {}),
-    },
-  };
-
-  // If driver was disqualified in this session, flag it on the ongoing job
-  if (payload.hardcoreDisqualified && !ongoingJob.hardcoreDisqualified) {
-    updateDoc.$set.hardcoreDisqualified = true;
-    updateDoc.$set.hardcoreDisqualifyReason =
-      payload.hardcoreDisqualifyReason || "Disqualified during driving";
+  // Fast path: check Redis authoritative state first (0 MongoDB reads)
+  let prevState = reqJobId ? await getJobCheckpointState(reqJobId) : null;
+  if (
+    prevState &&
+    (String(prevState.driverId || "") !== discordId || String(prevState.gameId || "") !== gameId)
+  ) {
+    prevState = null;
   }
 
-  // Append new route breadcrumbs if provided
-  if (Array.isArray(payload.newRoutePoints) && payload.newRoutePoints.length > 0) {
-    const sanitizedPoints = payload.newRoutePoints
-      .filter((pt) => pt && typeof pt.x === "number" && typeof pt.z === "number")
-      .map((pt) => ({
-        x: Math.round(pt.x),
-        z: Math.round(pt.z),
-        spd: Math.round(pt.spd || 0),
-      }));
+  let ongoingJob = null;
+  if (!prevState) {
+    const filter = {
+      guildId: NISMARA_GUILD_ID,
+      driverId: discordId,
+      gameId: gameId,
+      jobStatus: "ONGOING",
+    };
+    if (reqJobId) {
+      filter.jobId = reqJobId;
+    }
 
-    if (sanitizedPoints.length > 0) {
-      updateDoc.$push = {
-        routePath: {
-          $each: sanitizedPoints,
-          $slice: -15000,
-        },
+    ongoingJob = await db
+      .collection("jobhistories")
+      .findOne(filter, { sort: { createdAt: -1 } });
+
+    if (!ongoingJob) {
+      return {
+        saved: false,
+        message: "No active ONGOING job found for checkpoint.",
       };
     }
+
+    // Check if Redis already had state under resolved jobId
+    const resolvedRedis = await getJobCheckpointState(ongoingJob.jobId);
+    const mongoBase = ongoingJob.checkpoint
+      ? { ...ongoingJob.checkpoint, routePath: ongoingJob.routePath || [] }
+      : { routePath: ongoingJob.routePath || [] };
+
+    prevState = mergeCheckpointMonotonic(mongoBase, resolvedRedis || {}, {
+      jobId: String(ongoingJob.jobId),
+      driverId: discordId,
+      gameId: String(ongoingJob.gameId || gameId),
+      jobCategory: ongoingJob.jobCategory || "truck",
+      stops: ongoingJob.stops || [],
+      hardcoreDisqualified: ongoingJob.hardcoreDisqualified,
+      hardcoreDisqualifyReason: ongoingJob.hardcoreDisqualifyReason,
+      startedAtMs: ongoingJob.startedAt ? new Date(ongoingJob.startedAt).getTime() : nowMs,
+      lastMongoBackupAt: ongoingJob.updatedAt
+        ? new Date(ongoingJob.updatedAt).getTime()
+        : ongoingJob.startedAt
+        ? new Date(ongoingJob.startedAt).getTime()
+        : nowMs,
+    });
   }
 
-  await db.collection("jobhistories").updateOne({ _id: ongoingJob._id }, updateDoc);
+  const resolvedJobId = String(prevState.jobId || ongoingJob?.jobId || reqJobId);
+  const merged = mergeCheckpointMonotonic(prevState, payload, {
+    jobId: resolvedJobId,
+    driverId: discordId,
+    gameId,
+    nowIso: now.toISOString(),
+  });
+
+  // Safety backup to MongoDB Atlas ONLY while ONGOING and (>= 15 min elapsed OR emergency flush)
+  const lastBackupMs = Number(merged.lastMongoBackupAt || merged.startedAtMs || 0);
+  const isEmergency = Boolean(payload.emergency);
+  const shouldBackupMongo =
+    isEmergency || (lastBackupMs > 0 && nowMs - lastBackupMs >= MONGO_CHECKPOINT_BACKUP_INTERVAL_MS);
+
+  let backedUpToMongo = false;
+  if (shouldBackupMongo) {
+    const publicCheckpoint = {
+      jobCategory: merged.jobCategory,
+      currentStage: merged.currentStage,
+      stops: merged.stops,
+      passengerSatisfaction: merged.passengerSatisfaction,
+      minPassengerSatisfaction: merged.minPassengerSatisfaction,
+      averageSpeedKmh: merged.averageSpeedKmh,
+      speedCompliance: cleanPublicSpeedCompliance(merged.speedCompliance),
+      comfort: merged.comfort,
+      drivenDistanceKm: merged.drivenDistanceKm,
+      fuelUsedLiters: merged.fuelUsedLiters,
+      maxSpeedKmh: merged.maxSpeedKmh,
+      fines: merged.fines,
+      accumVehicleDamage: merged.accumVehicleDamage,
+      accumTrailerDamage: merged.accumTrailerDamage,
+      accumCargoDamage: merged.accumCargoDamage,
+      durationSeconds: merged.durationSeconds,
+      lastPosX: merged.lastPosX,
+      lastPosY: merged.lastPosY,
+      lastPosZ: merged.lastPosZ,
+      hardcoreDisqualified: merged.hardcoreDisqualified,
+      hardcoreDisqualifyReason: merged.hardcoreDisqualifyReason,
+      savedAt: now,
+    };
+
+    const backupSet = {
+      tracker: "Nismara",
+      checkpoint: publicCheckpoint,
+      routePath: merged.routePath,
+      updatedAt: now,
+      ...(merged.jobCategory === "coach" && merged.stops.length > 0 ? { stops: merged.stops } : {}),
+      ...(merged.hardcoreDisqualified
+        ? {
+            hardcoreDisqualified: true,
+            hardcoreDisqualifyReason:
+              merged.hardcoreDisqualifyReason || "Disqualified during driving",
+          }
+        : {}),
+    };
+
+    await db.collection("jobhistories").updateOne(
+      {
+        guildId: NISMARA_GUILD_ID,
+        driverId: discordId,
+        jobId: resolvedJobId,
+        jobStatus: "ONGOING",
+      },
+      { $set: backupSet }
+    );
+
+    merged.lastMongoBackupAt = nowMs;
+    backedUpToMongo = true;
+  }
+
+  // Persist authoritative checkpoint state to Redis (TTL 7 days)
+  await saveJobCheckpointState(resolvedJobId, merged, 604800);
 
   return {
     saved: true,
-    jobId: String(ongoingJob.jobId),
+    storage: backedUpToMongo ? "redis+mongo_backup" : "redis",
+    jobId: resolvedJobId,
     savedAt: now.toISOString(),
   };
 }

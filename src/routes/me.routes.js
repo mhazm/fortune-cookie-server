@@ -1,6 +1,11 @@
 import express from "express";
 import { authTracker } from "../middleware/authTracker.js";
-import { getCacheJson, setCacheJson } from "../config/redis.js";
+import {
+  getCacheJson,
+  setCacheJson,
+  getJobCheckpointState,
+} from "../config/redis.js";
+import { cleanPublicSpeedCompliance } from "../services/jobProcessor.js";
 
 const router = express.Router();
 const NISMARA_GUILD_ID = process.env.NISMARA_GUILD_ID || "863959415702028318";
@@ -126,6 +131,27 @@ const handleMeRequest = async (req, res) => {
     const guildSettingsDoc = cachedGuildSettings || fetchedGuildSettingsDoc;
     if (!cachedGuildSettings && fetchedGuildSettingsDoc) {
       setCacheJson(guildCacheKey, fetchedGuildSettingsDoc, 300).catch(() => {});
+    }
+
+    // Hydrate fresher Redis checkpoint onto ongoingJobDoc if available
+    let effectiveOngoingCheckpoint = ongoingJobDoc?.checkpoint || null;
+    let effectiveHardcoreDisqualified = Boolean(ongoingJobDoc?.hardcoreDisqualified);
+    let effectiveHardcoreReason = ongoingJobDoc?.hardcoreDisqualifyReason || "";
+    if (ongoingJobDoc?.jobId) {
+      const redisCp = await getJobCheckpointState(ongoingJobDoc.jobId);
+      if (redisCp) {
+        const mongoSavedMs = ongoingJobDoc.checkpoint?.savedAt
+          ? new Date(ongoingJobDoc.checkpoint.savedAt).getTime()
+          : 0;
+        const redisSavedMs = redisCp.savedAt ? new Date(redisCp.savedAt).getTime() : 0;
+        if (redisSavedMs >= mongoSavedMs || !effectiveOngoingCheckpoint) {
+          effectiveOngoingCheckpoint = redisCp;
+        }
+        if (redisCp.hardcoreDisqualified) {
+          effectiveHardcoreDisqualified = true;
+          effectiveHardcoreReason = effectiveHardcoreReason || redisCp.hardcoreDisqualifyReason || "";
+        }
+      }
     }
 
     const actualNC =
@@ -375,33 +401,33 @@ const handleMeRequest = async (req, res) => {
               destinationCity: ongoingJobDoc.destinationCity || "",
               cargoName: ongoingJobDoc.cargoName || "",
               isHardcoreEligibleAtStart: ongoingJobDoc.isHardcoreEligibleAtStart ?? true,
-              hardcoreDisqualified: Boolean(ongoingJobDoc.hardcoreDisqualified),
-              hardcoreDisqualifyReason: ongoingJobDoc.hardcoreDisqualifyReason || "",
-              checkpoint: ongoingJobDoc.checkpoint
+              hardcoreDisqualified: effectiveHardcoreDisqualified,
+              hardcoreDisqualifyReason: effectiveHardcoreReason,
+              checkpoint: effectiveOngoingCheckpoint
                 ? {
-                    jobCategory: ongoingJobDoc.checkpoint.jobCategory || ongoingJobDoc.jobCategory || "truck",
-                    currentStage: ongoingJobDoc.checkpoint.currentStage ?? 0,
-                    stops: Array.isArray(ongoingJobDoc.checkpoint.stops) ? ongoingJobDoc.checkpoint.stops : [],
-                    passengerSatisfaction: ongoingJobDoc.checkpoint.passengerSatisfaction ?? 100,
-                    minPassengerSatisfaction: ongoingJobDoc.checkpoint.minPassengerSatisfaction ?? 100,
-                    averageSpeedKmh: ongoingJobDoc.checkpoint.averageSpeedKmh ?? 0,
-                    speedCompliance: ongoingJobDoc.checkpoint.speedCompliance || null,
-                    comfort: ongoingJobDoc.checkpoint.comfort || null,
-                    drivenDistanceKm: ongoingJobDoc.checkpoint.drivenDistanceKm ?? 0,
-                    fuelUsedLiters: ongoingJobDoc.checkpoint.fuelUsedLiters ?? 0,
-                    maxSpeedKmh: ongoingJobDoc.checkpoint.maxSpeedKmh ?? 0,
-                    fines: ongoingJobDoc.checkpoint.fines || [],
-                    accumVehicleDamage: ongoingJobDoc.checkpoint.accumVehicleDamage ?? 0,
-                    accumTrailerDamage: ongoingJobDoc.checkpoint.accumTrailerDamage ?? 0,
-                    accumCargoDamage: ongoingJobDoc.checkpoint.accumCargoDamage ?? 0,
-                    durationSeconds: ongoingJobDoc.checkpoint.durationSeconds ?? 0,
-                    lastPosX: ongoingJobDoc.checkpoint.lastPosX ?? 0,
-                    lastPosY: ongoingJobDoc.checkpoint.lastPosY ?? 0,
-                    lastPosZ: ongoingJobDoc.checkpoint.lastPosZ ?? 0,
-                    hardcoreDisqualified: Boolean(ongoingJobDoc.checkpoint.hardcoreDisqualified),
-                    hardcoreDisqualifyReason: ongoingJobDoc.checkpoint.hardcoreDisqualifyReason || "",
-                    savedAt: ongoingJobDoc.checkpoint.savedAt
-                      ? new Date(ongoingJobDoc.checkpoint.savedAt).toISOString()
+                    jobCategory: effectiveOngoingCheckpoint.jobCategory || ongoingJobDoc.jobCategory || "truck",
+                    currentStage: effectiveOngoingCheckpoint.currentStage ?? 0,
+                    stops: Array.isArray(effectiveOngoingCheckpoint.stops) ? effectiveOngoingCheckpoint.stops : [],
+                    passengerSatisfaction: effectiveOngoingCheckpoint.passengerSatisfaction ?? 100,
+                    minPassengerSatisfaction: effectiveOngoingCheckpoint.minPassengerSatisfaction ?? 100,
+                    averageSpeedKmh: effectiveOngoingCheckpoint.averageSpeedKmh ?? 0,
+                    speedCompliance: cleanPublicSpeedCompliance(effectiveOngoingCheckpoint.speedCompliance),
+                    comfort: effectiveOngoingCheckpoint.comfort || null,
+                    drivenDistanceKm: effectiveOngoingCheckpoint.drivenDistanceKm ?? 0,
+                    fuelUsedLiters: effectiveOngoingCheckpoint.fuelUsedLiters ?? 0,
+                    maxSpeedKmh: effectiveOngoingCheckpoint.maxSpeedKmh ?? 0,
+                    fines: effectiveOngoingCheckpoint.fines || [],
+                    accumVehicleDamage: effectiveOngoingCheckpoint.accumVehicleDamage ?? 0,
+                    accumTrailerDamage: effectiveOngoingCheckpoint.accumTrailerDamage ?? 0,
+                    accumCargoDamage: effectiveOngoingCheckpoint.accumCargoDamage ?? 0,
+                    durationSeconds: effectiveOngoingCheckpoint.durationSeconds ?? 0,
+                    lastPosX: effectiveOngoingCheckpoint.lastPosX ?? 0,
+                    lastPosY: effectiveOngoingCheckpoint.lastPosY ?? 0,
+                    lastPosZ: effectiveOngoingCheckpoint.lastPosZ ?? 0,
+                    hardcoreDisqualified: Boolean(effectiveOngoingCheckpoint.hardcoreDisqualified || effectiveHardcoreDisqualified),
+                    hardcoreDisqualifyReason: effectiveOngoingCheckpoint.hardcoreDisqualifyReason || effectiveHardcoreReason || "",
+                    savedAt: effectiveOngoingCheckpoint.savedAt
+                      ? new Date(effectiveOngoingCheckpoint.savedAt).toISOString()
                       : null,
                   }
                 : null,

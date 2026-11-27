@@ -1,18 +1,87 @@
 import express from "express";
 import { authTracker } from "../middleware/authTracker.js";
-import { setLiveTelemetry, getAllLiveTelemetry } from "../config/redis.js";
+import {
+  setLiveTelemetry,
+  getAllLiveTelemetry,
+  getLiveTelemetryByDriver,
+  setDriverLastPresence,
+  getDriverLastPresence,
+  getBatchDriverPresence,
+  getJobCheckpointState,
+  saveJobCheckpointState,
+} from "../config/redis.js";
+import { resolveLocationLabel } from "../utils/cityLocator.js";
+import { evaluateServerLiveSpeedSample } from "../services/jobProcessor.js";
 
 const router = express.Router();
 
+function formatGameFullName(gameId) {
+  return String(gameId) === "2" ? "American Truck Simulator" : "Euro Truck Simulator 2";
+}
+
+function formatPresenceResponse(discordId, live, lastPresence) {
+  const id = String(discordId || "");
+  if (live) {
+    const serverType = live.serverType || "Singleplayer";
+    const statusLabel = `Online — ${serverType}`;
+    const locationLabel = live.locationLabel || (live.nearestCity ? `Driving around ${live.nearestCity}` : `Driving in ${live.gameId === "2" ? "ATS" : "ETS2"}`);
+    const lastLocation = live.lastLocation || lastPresence?.lastLocation || live.nearestCity || null;
+
+    return {
+      discordId: id,
+      online: true,
+      inGame: true,
+      statusLabel,
+      gameId: String(live.gameId || "1"),
+      game: formatGameFullName(live.gameId),
+      serverType,
+      serverName: live.serverName || null,
+      nearestCity: live.nearestCity || null,
+      locationLabel,
+      lastLocation,
+      lastOnlineAt: live.updatedAt || new Date().toISOString(),
+      speed: Number(live.speed || 0),
+      isPaused: Boolean(live.isPaused),
+      fleetNumber: live.fleetNumber || null,
+      jobSummary: live.jobSummary || null,
+    };
+  }
+
+  return {
+    discordId: id,
+    online: false,
+    inGame: false,
+    statusLabel: "Offline",
+    gameId: lastPresence?.gameId || null,
+    game: lastPresence?.game || null,
+    serverType: lastPresence?.serverType || null,
+    serverName: lastPresence?.serverName || null,
+    nearestCity: lastPresence?.nearestCity || null,
+    locationLabel: lastPresence?.lastLocation ? `Last Location: ${lastPresence.lastLocation}` : null,
+    lastLocation: lastPresence?.lastLocation || null,
+    lastOnlineAt: lastPresence?.lastOnlineAt || null,
+    speed: 0,
+    isPaused: false,
+    fleetNumber: lastPresence?.fleetNumber || null,
+    jobSummary: null,
+  };
+}
+
 /**
  * POST /api/tracker/telemetry/live
- * In-game plugin sends live position every 3-5 seconds.
- * Saved in Redis hash/string with 30s TTL.
+ * In-game plugin sends live position every ~4 seconds.
+ * - Saved in Redis with 30s TTL (`fleet:live:<gameId>:<discordId>`)
+ * - Updates persistent last presence in Redis with 7d TTL (`driver:last_presence:<discordId>`)
+ * - Runs independent server-side speed cooldown anti-cheat tracker inside `cp:job:<jobId>`
+ * Zero MongoDB queries/writes.
  */
 router.post("/telemetry/live", authTracker, async (req, res) => {
   try {
     const user = req.driverUser;
     const body = req.body || {};
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const nowMs = now.getTime();
 
     const rawGameId = String(body.gameId || req.headers["x-game-id"] || "1").toLowerCase();
     const gameId =
@@ -20,41 +89,192 @@ router.post("/telemetry/live", authTracker, async (req, res) => {
         ? "2"
         : "1";
 
-    const driverKey = `${gameId}:${user.discordId}`;
+    const discordId = String(user.discordId || "");
+    const driverKey = `${gameId}:${discordId}`;
+
+    const x = Number(body.x || 0);
+    const y = Number(body.y || 0);
+    const z = Number(body.z || 0);
+    const speed = Number(body.speed || 0);
+    const isPaused = Boolean(body.isPaused);
+    const jobCategory = String(body.jobCategory || "truck").toLowerCase() === "coach" ? "coach" : "truck";
+    const jobId = body.jobId ? String(body.jobId).trim() : "";
+    const serverType = String(body.serverType || "Singleplayer").trim() || "Singleplayer";
+    const serverName = body.serverName ? String(body.serverName).trim() : null;
+    const sourceCity = body.sourceCity ? String(body.sourceCity).trim() : "";
+    const destinationCity = body.destinationCity ? String(body.destinationCity).trim() : "";
+    const cargoName = body.cargoName ? String(body.cargoName).trim() : "";
+    const plannedDistanceKm = Number(body.plannedDistanceKm || 0);
+    const remainingDistanceKm = Number(body.remainingDistanceKm || 0);
+
+    const loc = resolveLocationLabel(gameId, x, z, { sourceCity, destinationCity });
+
+    const jobSummary =
+      jobId || (sourceCity && destinationCity)
+        ? {
+            jobId: jobId || null,
+            sourceCity: sourceCity || null,
+            destinationCity: destinationCity || null,
+            cargoName: cargoName || null,
+            jobCategory,
+            plannedDistanceKm: Math.round(plannedDistanceKm),
+            remainingDistanceKm: Math.round(remainingDistanceKm),
+          }
+        : null;
 
     const telemetryPacket = {
-      discordId: String(user.discordId),
+      discordId,
       driverName: user.name || "Driver",
       truckyRank: user.truckyRank || "Driver",
-      gameId: gameId,
+      gameId,
+      game: formatGameFullName(gameId),
       fleetNumber: body.fleetNumber || null,
-      jobCategory: body.jobCategory || "truck",
-      vehicleType: body.vehicleType || (body.jobCategory === "coach" ? "bus" : "truck"),
+      jobCategory,
+      vehicleType: body.vehicleType || (jobCategory === "coach" ? "bus" : "truck"),
       passengerSatisfaction:
         body.passengerSatisfaction !== undefined ? Number(body.passengerSatisfaction) : null,
-      x: Number(body.x || 0),
-      y: Number(body.y || 0),
-      z: Number(body.z || 0),
-      speed: Number(body.speed || 0),
+      x,
+      y,
+      z,
+      speed,
       heading: Number(body.heading || 0),
       gear: Number(body.gear || 0),
       drivenDistanceKm: Number(body.drivenDistanceKm || 0),
-      isPaused: Boolean(body.isPaused),
-      serverType: body.serverType || "Singleplayer",
-      updatedAt: new Date().toISOString(),
+      isPaused,
+      serverType,
+      serverName,
+      nearestCity: loc.nearestCity,
+      locationLabel: loc.locationLabel,
+      lastLocation: loc.lastLocation,
+      jobSummary,
+      updatedAt: nowIso,
     };
 
+    // Persist live telemetry (30s TTL)
     await setLiveTelemetry(driverKey, telemetryPacket, 30);
+
+    // Update last-known presence (7-day TTL), keeping previous specific city if current fallback is generic
+    const prevPresence = await getDriverLastPresence(discordId);
+    const isGenericLoc = loc.lastLocation === "ETS2" || loc.lastLocation === "ATS";
+    const bestLastLocation =
+      !isGenericLoc && loc.lastLocation
+        ? loc.lastLocation
+        : prevPresence?.lastLocation || loc.lastLocation;
+
+    await setDriverLastPresence(
+      discordId,
+      {
+        discordId,
+        driverName: user.name || "Driver",
+        gameId,
+        game: formatGameFullName(gameId),
+        serverType,
+        serverName,
+        nearestCity: loc.nearestCity || prevPresence?.nearestCity || null,
+        locationLabel: loc.locationLabel,
+        lastLocation: bestLastLocation,
+        fleetNumber: body.fleetNumber || prevPresence?.fleetNumber || null,
+        lastOnlineAt: nowIso,
+      },
+      604800
+    );
+
+    // Independent server-side speed cooldown anti-cheat monitor for active job (pure Redis)
+    if (jobId) {
+      const existingCp = await getJobCheckpointState(jobId);
+      if (existingCp && String(existingCp.driverId || "") === discordId) {
+        const updatedCp = evaluateServerLiveSpeedSample(existingCp, {
+          speedKmh: speed,
+          gameId,
+          jobCategory,
+          isPaused,
+          nowMs,
+        });
+        updatedCp.lastPosX = x;
+        updatedCp.lastPosY = y;
+        updatedCp.lastPosZ = z;
+        await saveJobCheckpointState(jobId, updatedCp, 604800);
+      }
+    }
 
     return res.json({
       success: true,
-      timestamp: telemetryPacket.updatedAt,
+      timestamp: nowIso,
+      locationLabel: loc.locationLabel,
+      nearestCity: loc.nearestCity,
     });
   } catch (err) {
     console.error("[POST /api/tracker/telemetry/live Error]:", err);
     return res.status(500).json({
       success: false,
       error: "Failed to record live telemetry.",
+    });
+  }
+});
+
+/**
+ * GET /api/tracker/telemetry/presence?discordIds=id1,id2,...
+ * Public read-only batch presence lookup backed 100% by Redis (0 MongoDB queries).
+ */
+router.get("/telemetry/presence", async (req, res) => {
+  try {
+    const rawIds = String(req.query.discordIds || "").trim();
+    if (!rawIds) {
+      return res.json({ success: true, data: {} });
+    }
+
+    const ids = rawIds
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 100);
+
+    const batch = await getBatchDriverPresence(ids);
+    const data = {};
+    for (const id of ids) {
+      const entry = batch[id] || { live: null, lastPresence: null };
+      data[id] = formatPresenceResponse(id, entry.live, entry.lastPresence);
+    }
+
+    return res.json({
+      success: true,
+      count: Object.keys(data).length,
+      data,
+    });
+  } catch (err) {
+    console.error("[GET /api/tracker/telemetry/presence Error]:", err);
+    return res.status(500).json({
+      success: false,
+      error: "Failed to fetch driver presence.",
+    });
+  }
+});
+
+/**
+ * GET /api/tracker/telemetry/presence/:discordId
+ * Public read-only single driver presence lookup backed 100% by Redis (0 MongoDB queries).
+ */
+router.get("/telemetry/presence/:discordId", async (req, res) => {
+  try {
+    const discordId = String(req.params.discordId || "").trim();
+    if (!discordId) {
+      return res.status(400).json({ success: false, error: "Missing discordId." });
+    }
+
+    const [live, lastPresence] = await Promise.all([
+      getLiveTelemetryByDriver(discordId),
+      getDriverLastPresence(discordId),
+    ]);
+
+    return res.json({
+      success: true,
+      data: formatPresenceResponse(discordId, live, lastPresence),
+    });
+  } catch (err) {
+    console.error("[GET /api/tracker/telemetry/presence/:discordId Error]:", err);
+    return res.status(500).json({
+      success: false,
+      error: "Failed to fetch driver presence.",
     });
   }
 });
@@ -94,4 +314,3 @@ router.get("/telemetry/live-map", async (req, res) => {
 });
 
 export default router;
-

@@ -6,6 +6,8 @@ import {
   getCacheJson,
   setCacheJson,
   shouldFlushDeviceHeartbeat,
+  getDriverLastPresence,
+  setDriverLastPresence,
 } from "../config/redis.js";
 import { verifyClientRequestSignature } from "../utils/clientSecurity.js";
 
@@ -166,8 +168,10 @@ export async function authTracker(req, res, next) {
 
     // Enforce per-device revocation from Dashboard -> Tracker
     const existingDevices = Array.isArray(user.trackerDevices) ? user.trackerDevices : [];
+    let isKnownDevice = false;
     if (deviceId) {
       const matched = existingDevices.find((d) => d && d.deviceId === deviceId);
+      isKnownDevice = Boolean(matched);
       if (matched && matched.revoked === true) {
         return res.status(403).json({
           success: false,
@@ -178,14 +182,34 @@ export async function authTracker(req, res, next) {
       }
     }
 
-    // Throttle MongoDB Atlas heartbeat writes (max 1x / 60s per device, or immediately on game state change)
-    const shouldFlushDb = await shouldFlushDeviceHeartbeat(
+    // Throttle MongoDB Atlas heartbeat writes (max 1x / 30 min per device, or immediately on new device / game state change)
+    const throttleHit = await shouldFlushDeviceHeartbeat(
       String(user._id),
       deviceId || "default",
       activeGame || "",
       clientType,
-      60
+      1800
     );
+    const shouldFlushDb = throttleHit || (Boolean(deviceId) && !isKnownDevice);
+
+    // Lightly refresh Redis lastOnlineAt (without overwriting in-game lastLocation/game)
+    if (user.discordId) {
+      const dId = String(user.discordId);
+      getDriverLastPresence(dId)
+        .then((prev) => {
+          const updatedPresence = {
+            ...(prev || {}),
+            discordId: dId,
+            driverName: user.name || prev?.driverName || "Driver",
+            lastOnlineAt: new Date().toISOString(),
+          };
+          if (activeGame && !prev?.game) {
+            updatedPresence.game = activeGame;
+          }
+          return setDriverLastPresence(dId, updatedPresence, 604800);
+        })
+        .catch(() => {});
+    }
 
     if (shouldFlushDb) {
       const now = new Date();
