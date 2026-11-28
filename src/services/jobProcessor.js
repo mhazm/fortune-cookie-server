@@ -1225,6 +1225,7 @@ export async function processJobComplete(db, user, payload) {
   const discordId = String(user.discordId || "");
   const truckyId = String(user.truckyId || "0");
   const gameId = normalizeGameId(payload.gameId);
+  const gameName = mapGameName(gameId);
   const reqJobId = payload.jobId ? String(payload.jobId) : "";
 
   // Find target ONGOING job (by jobId if known, else latest ONGOING job for this driver + gameId)
