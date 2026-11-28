@@ -14,6 +14,11 @@ import {
 } from "../utils/coachHelper.js";
 import { evaluateNcEventForJob } from "../utils/ncEventHelper.js";
 import { recalculateAndSaveDrivingScore } from "../utils/drivingScore.js";
+import {
+  notifyJobStarted,
+  notifyJobCompleted,
+  notifyJobCanceled,
+} from "./discordNotifier.js";
 
 const NISMARA_GUILD_ID = process.env.NISMARA_GUILD_ID || "863959415702028318";
 const SYSTEM_MANAGER_ID = "NISMARA_TRACKER_SYSTEM";
@@ -815,6 +820,7 @@ export async function processJobStart(db, user, payload) {
   const requestedFleetNumber = String(payload.fleetNumber || "");
 
   // Check if driver already has an ONGOING job in this game
+  let autoCanceledJob = null;
   const existingOngoing = await db.collection("jobhistories").findOne({
     guildId: NISMARA_GUILD_ID,
     driverId: discordId,
@@ -889,7 +895,7 @@ export async function processJobStart(db, user, payload) {
         hardcoreDisqualifyReason:
           existingOngoing.hardcoreDisqualifyReason ||
           mergedResumeCp?.hardcoreDisqualifyReason ||
-          null,
+          "",
         checkpoint: mergedResumeCp
           ? {
               ...mergedResumeCp,
@@ -932,6 +938,10 @@ export async function processJobStart(db, user, payload) {
         { $inc: { totalPoints: CANCEL_PENALTY_POINTS } },
         { upsert: true }
       );
+      autoCanceledJob = {
+        jobId: String(existingOngoing.jobId),
+        penaltyPoints: CANCEL_PENALTY_POINTS,
+      };
     }
   }
 
@@ -1198,6 +1208,33 @@ export async function processJobStart(db, user, payload) {
     `[Job Start] Job #${jobId} (${jobCategory}) started by ${user.name} (${discordId}) | ${sourceCity} -> ${destinationCity} | Mode: ${gameMode} | Fleet: ${fleetDataObj.fleet_number || "Rental/None"} | Hardcore at Start: ${isHardcoreEligibleAtStart ? "YES" : "NO (" + startDisqualifyReasons.join("; ") + ")"}`
   );
 
+  // Fire-and-forget Discord DM (Delivery Order / Passenger Manifest PDF) & Special Contract notification
+  notifyJobStarted(db, {
+    user,
+    jobId,
+    game: gameName,
+    gameMode,
+    jobCategory,
+    marketType,
+    isSpecialContract,
+    sourceCity,
+    destinationCity,
+    sourceCompany,
+    destinationCompany,
+    cargoName,
+    cargoMass: cargoMassTons,
+    plannedDistanceKm,
+    stops,
+    totalPassengers,
+    vehicleBrand,
+    vehicleModel,
+    fleetNumber: fleetDataObj.fleet_number || "",
+    startedAt: now,
+    isHardcoreEligibleAtStart,
+    hardcoreDisqualifyReason: isHardcoreEligibleAtStart ? "" : startDisqualifyReasons.join("; "),
+    autoCanceledJob,
+  }).catch((err) => console.error("[Discord Notify Start Error]:", err.message));
+
   return {
     resumed: false,
     jobId: jobId,
@@ -1210,10 +1247,10 @@ export async function processJobStart(db, user, payload) {
     lockedCargoPrice: lockedCargoPrice,
     isSpecialContract: isSpecialContract,
     gameMode: gameMode,
-    fleetNumber: fleetDataObj.fleet_number,
+    fleetNumber: fleetDataObj.fleet_number || "",
     isHardcoreEligibleAtStart: isHardcoreEligibleAtStart,
     hardcoreDisqualifyReason: isHardcoreEligibleAtStart
-      ? null
+      ? ""
       : startDisqualifyReasons.join("; "),
   };
 }
@@ -1933,6 +1970,15 @@ export async function processJobComplete(db, user, payload) {
     penalty.speed +
     penalty.distance;
 
+  let totalPointsBefore = 0;
+  let currentPenaltyPoints = 0;
+  const existingPointsDoc = await db.collection("points").findOne({
+    guildId: NISMARA_GUILD_ID,
+    userId: discordId,
+  });
+  totalPointsBefore = Number(existingPointsDoc?.totalPoints || 0);
+  currentPenaltyPoints = totalPointsBefore;
+
   if (penalty.total > 0) {
     await db.collection("pointhistories").insertOne({
       guildId: NISMARA_GUILD_ID,
@@ -1944,11 +1990,13 @@ export async function processJobComplete(db, user, payload) {
       createdAt: now,
     });
 
-    await db.collection("points").findOneAndUpdate(
+    const updatedPtsRes = await db.collection("points").findOneAndUpdate(
       { guildId: NISMARA_GUILD_ID, userId: discordId },
       { $inc: { totalPoints: penalty.total } },
-      { upsert: true }
+      { upsert: true, returnDocument: "after" }
     );
+    const updatedPtsDoc = updatedPtsRes?.value || updatedPtsRes;
+    currentPenaltyPoints = Number(updatedPtsDoc?.totalPoints ?? totalPointsBefore + penalty.total);
   }
 
   // =========================================================================
@@ -2198,6 +2246,59 @@ export async function processJobComplete(db, user, payload) {
     `[Job Complete] Job #${jobId} (${jobCategory}) COMPLETED by ${user.name} (${discordId}) | ${km} km | Mode: ${gameMode} | Stats: ${statsType} | Net Revenue: ${rewardTotal} NC | XP: +${xp.total} | Hardcore: ${hcEval.isEligible ? "YES (+" + hcEval.hardcorePoints + " HP)" : "NO"}`
   );
 
+  // Fire-and-forget Discord DM (Manifest Job / Passenger Report PDF), Manager Log, Special Contract & SP Warnings
+  notifyJobCompleted(db, {
+    user,
+    jobId,
+    game: gameName,
+    gameMode,
+    jobCategory,
+    marketType: driverJob.marketType || (isCoach ? "Bus Company Job" : "Freight Market"),
+    isSpecialContract,
+    sourceCity: driverJob.sourceCity || "Unknown",
+    destinationCity: driverJob.destinationCity || "Unknown",
+    sourceCompany: driverJob.sourceCompany || "-",
+    destinationCompany: driverJob.destinationCompany || "-",
+    cargoName: driverJob.cargoName || (isCoach ? "Passengers" : "Freight Cargo"),
+    cargoMass: massTons,
+    stops,
+    totalPassengers,
+    passengerSatisfaction,
+    punctualityRate: punctuality?.punctualityRate ?? 100,
+    distanceKm: km,
+    durationSeconds,
+    fuelUsedL,
+    maxSpeedKmh,
+    averageSpeedKmh,
+    statsType,
+    lateDelivery: Boolean(payload.isLate),
+    vehicleBrand: driverJob.vehicle?.brand || "",
+    vehicleModel: driverJob.vehicle?.model || "",
+    fleetNumber: fleetDataObj.fleet_number || "",
+    vehicleDamagePct: vehicleDmg,
+    trailerDamagePct: effTrailerDmg,
+    cargoDamagePct: effCargoDmg,
+    reward,
+    cost,
+    discount,
+    tax: { rate: taxRate, amount: taxAmount },
+    rewardTotal,
+    newTotalNC,
+    xp,
+    penalty,
+    finesEvents,
+    maintenancePenaltyAmount,
+    rentShareRate,
+    userBoostMultiplier,
+    isHardcore: hcEval.isEligible,
+    hardcorePoints: hcEval.hardcorePoints,
+    deliveryStars: hcEval.deliveryRating.totalStars,
+    drivingScore,
+    totalPointsBefore,
+    currentPenaltyPoints,
+    completedAt: now,
+  }).catch((err) => console.error("[Discord Notify Complete Error]:", err.message));
+
   return {
     jobId,
     tracker: "Nismara",
@@ -2225,7 +2326,7 @@ export async function processJobComplete(db, user, payload) {
     tax: { rate: taxRate, amount: taxAmount },
     xp,
     penalty,
-    fleetNumber: fleetDataObj.fleet_number,
+    fleetNumber: fleetDataObj.fleet_number || "",
     isHardcore: hcEval.isEligible,
     hardcoreEligible: hcEval.isEligible,
     isHardcoreEligibleAtStart: driverJob.isHardcoreEligibleAtStart ?? true,
@@ -2233,7 +2334,7 @@ export async function processJobComplete(db, user, payload) {
     hardcorePoints: hcEval.hardcorePoints,
     deliveryStars: hcEval.deliveryRating.totalStars,
     deliveryRating: hcEval.deliveryRating,
-    hardcoreDisqualifyReason: hcEval.disqualifyReason,
+    hardcoreDisqualifyReason: hcEval.disqualifyReason || "",
   };
 }
 
@@ -2298,6 +2399,13 @@ export async function processJobCancel(db, user, payload) {
   console.log(
     `[Job Cancel] Job #${canceledJob.jobId} CANCELED by ${user.name} (${discordId}) -> +${CANCEL_PENALTY_POINTS} Penalty Points`
   );
+
+  notifyJobCanceled(db, {
+    discordId,
+    jobId: String(canceledJob.jobId),
+    points: CANCEL_PENALTY_POINTS,
+    reason: `Pinalti Pembatalan Pekerjaan: Job #${canceledJob.jobId} dibatalkan sebelum selesai.`,
+  }).catch((err) => console.error("[Discord Notify Cancel Error]:", err.message));
 
   return {
     canceled: true,
