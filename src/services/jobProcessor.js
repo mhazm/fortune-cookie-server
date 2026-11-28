@@ -2106,6 +2106,7 @@ export async function processJobComplete(db, user, payload) {
         status: "completed",
         distanceKm: km,
         durationSeconds: durationSeconds,
+        fuelUsedL: Math.round(fuelUsedL * 10) / 10,
         revenue: rewardTotal,
         isHardcore: hcEval.isEligible,
         hardcoreRating: hcEval.deliveryRating.totalStars,
