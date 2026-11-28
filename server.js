@@ -8,6 +8,7 @@ import pointsRoutes from "./src/routes/points.routes.js";
 import updaterRoutes from "./src/routes/updater.routes.js";
 import eventsRoutes from "./src/routes/events.routes.js";
 import newsRoutes from "./src/routes/news.routes.js";
+import changelogRoutes from "./src/routes/changelog.routes.js";
 import telemetryRoutes from "./src/routes/telemetry.routes.js";
 import authRoutes from "./src/routes/auth.routes.js";
 import { initRedis } from "./src/config/redis.js";
@@ -81,6 +82,7 @@ app.use("/api/tracker", updaterRoutes);
 app.use("/api/tracker/events", eventsRoutes);
 app.use("/api/tracker/news", newsRoutes);
 app.use("/api/tracker/articles", newsRoutes);
+app.use("/api/tracker/changelog", changelogRoutes);
 
 async function bootstrap() {
   try {
