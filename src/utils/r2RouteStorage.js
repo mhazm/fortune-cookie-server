@@ -108,7 +108,52 @@ export function normalizeRoutePointsToTuples(rawPoints) {
     tuples.push([x, z, spd]);
   }
 
-  return tuples;
+  // Strip leading stationary spawn teleport(s) before truck begins driving
+  let startIdx = 0;
+  while (tuples.length - startIdx >= 2) {
+    const p0 = tuples[startIdx];
+    const p1 = tuples[startIdx + 1];
+    const jumpDist = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]);
+    if (p0[2] <= 2 && p1[2] <= 2 && jumpDist > 1500) {
+      startIdx++;
+    } else {
+      break;
+    }
+  }
+  let cleaned = startIdx > 0 ? tuples.slice(startIdx) : tuples;
+
+  // Strip full-route prefix replays (`[A..M, A..Z]` or `[A..Z, A..Z, A..Z]`)
+  if (cleaned.length >= 4) {
+    const s0 = cleaned[0];
+    const s1 = cleaned[1];
+    const splits = [0];
+    for (let i = 2; i < cleaned.length; i++) {
+      const prev = cleaned[i - 1];
+      const cur = cleaned[i];
+      if (Math.hypot(cur[0] - prev[0], cur[1] - prev[1]) <= 1000) continue;
+      const match0 = Math.hypot(cur[0] - s0[0], cur[1] - s0[1]) <= 50;
+      const match1 =
+        i + 1 < cleaned.length
+          ? Math.hypot(cleaned[i + 1][0] - s1[0], cleaned[i + 1][1] - s1[1]) <= 50
+          : false;
+      if (match0 && match1) {
+        splits.push(i);
+      }
+    }
+    if (splits.length > 1) {
+      let best = [];
+      for (let k = 0; k < splits.length; k++) {
+        const seg = cleaned.slice(
+          splits[k],
+          k + 1 < splits.length ? splits[k + 1] : cleaned.length
+        );
+        if (seg.length >= best.length) best = seg;
+      }
+      cleaned = best;
+    }
+  }
+
+  return cleaned;
 }
 
 /**

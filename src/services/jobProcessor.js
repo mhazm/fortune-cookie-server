@@ -120,14 +120,100 @@ export function sanitizeRoutePoints(points) {
 }
 
 /**
- * Merges two routePath arrays of `{ x, z, spd }`, skipping consecutive duplicate (x, z) points
- * and capping to the most recent MAX_ROUTE_PATH_POINTS entries.
+ * Cleans two known route recording anomalies without touching genuine ferry crossings:
+ * 1) Leading stationary spawn teleports (pts[0] and pts[1] both <= 2 km/h with > 1,500m jump)
+ * 2) Full-route prefix replays appended onto an earlier copy (`[A..M, A..Z]` or `[A..Z, A..Z, A..Z]`)
+ */
+export function cleanRoutePoints(rawPoints) {
+  let pts = sanitizeRoutePoints(rawPoints);
+  if (pts.length < 2) return pts;
+
+  // 1) Trim leading stationary spawn teleport(s) before truck begins driving
+  while (pts.length >= 2) {
+    const p0 = pts[0];
+    const p1 = pts[1];
+    const jumpDist = Math.hypot(p1.x - p0.x, p1.z - p0.z);
+    if (p0.spd <= 2 && p1.spd <= 2 && jumpDist > 1500) {
+      pts = pts.slice(1);
+    } else {
+      break;
+    }
+  }
+
+  if (pts.length < 4) return pts;
+
+  // 2) Detect full-route restarts (sudden >1,000m jump back onto pts[0..1])
+  const start0 = pts[0];
+  const start1 = pts[1];
+  const splitIndices = [0];
+
+  for (let i = 2; i < pts.length; i++) {
+    const prev = pts[i - 1];
+    const cur = pts[i];
+    const jumpFromPrev = Math.hypot(cur.x - prev.x, cur.z - prev.z);
+    if (jumpFromPrev <= 1000) continue;
+
+    const matchStart0 = Math.hypot(cur.x - start0.x, cur.z - start0.z) <= 50;
+    const matchStart1 =
+      i + 1 < pts.length
+        ? Math.hypot(pts[i + 1].x - start1.x, pts[i + 1].z - start1.z) <= 50
+        : false;
+
+    if (matchStart0 && matchStart1) {
+      splitIndices.push(i);
+    }
+  }
+
+  if (splitIndices.length > 1) {
+    let bestSegment = [];
+    for (let s = 0; s < splitIndices.length; s++) {
+      const from = splitIndices[s];
+      const to = s + 1 < splitIndices.length ? splitIndices[s + 1] : pts.length;
+      const seg = pts.slice(from, to);
+      // Prefer longest segment; on tie prefer the latest (most complete) copy
+      if (seg.length >= bestSegment.length) {
+        bestSegment = seg;
+      }
+    }
+    pts = bestSegment;
+  }
+
+  return pts;
+}
+
+/**
+ * Merges two routePath arrays of `{ x, z, spd }`, preventing full-route duplication,
+ * skipping consecutive duplicate (x, z) points, and capping to MAX_ROUTE_PATH_POINTS.
  */
 export function mergeRoutePaths(existingPath, incomingPoints) {
   const base = sanitizeRoutePoints(existingPath);
   const next = sanitizeRoutePoints(incomingPoints);
   if (next.length === 0) {
-    return base.length > MAX_ROUTE_PATH_POINTS ? base.slice(-MAX_ROUTE_PATH_POINTS) : base;
+    const cleanedBase = cleanRoutePoints(base);
+    return cleanedBase.length > MAX_ROUTE_PATH_POINTS
+      ? cleanedBase.slice(-MAX_ROUTE_PATH_POINTS)
+      : cleanedBase;
+  }
+  if (base.length === 0) {
+    const cleanedNext = cleanRoutePoints(next);
+    return cleanedNext.length > MAX_ROUTE_PATH_POINTS
+      ? cleanedNext.slice(-MAX_ROUTE_PATH_POINTS)
+      : cleanedNext;
+  }
+
+  // If `next` starts at the exact same origin prefix as `base`, `next` is a full route
+  // snapshot (not an incremental delta) — replace instead of appending to prevent Finish->Start loops.
+  if (
+    base.length >= 2 &&
+    next.length >= 2 &&
+    Math.hypot(next[0].x - base[0].x, next[0].z - base[0].z) <= 50 &&
+    Math.hypot(next[1].x - base[1].x, next[1].z - base[1].z) <= 50
+  ) {
+    const chosen = next.length >= base.length ? next : base;
+    const cleaned = cleanRoutePoints(chosen);
+    return cleaned.length > MAX_ROUTE_PATH_POINTS
+      ? cleaned.slice(-MAX_ROUTE_PATH_POINTS)
+      : cleaned;
   }
 
   const combined = base.slice();
@@ -136,10 +222,11 @@ export function mergeRoutePaths(existingPath, incomingPoints) {
     if (prev && prev.x === pt.x && prev.z === pt.z) continue;
     combined.push(pt);
   }
-  if (combined.length > MAX_ROUTE_PATH_POINTS) {
-    return combined.slice(-MAX_ROUTE_PATH_POINTS);
+  const cleaned = cleanRoutePoints(combined);
+  if (cleaned.length > MAX_ROUTE_PATH_POINTS) {
+    return cleaned.slice(-MAX_ROUTE_PATH_POINTS);
   }
-  return combined;
+  return cleaned;
 }
 
 /**
