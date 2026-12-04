@@ -6,6 +6,7 @@ import {
   deleteLiveSpeedMonitorState,
 } from "../config/redis.js";
 import { verifyOfflineJobChain } from "../utils/clientSecurity.js";
+import { uploadJobRouteToR2 } from "../utils/r2RouteStorage.js";
 import {
   isCoachJob,
   getCoachCargoKey,
@@ -1021,6 +1022,7 @@ export async function processJobStart(db, user, payload) {
           error: "START_NEW_JOB",
           cancelPenaltyApplied: true,
         },
+        $unset: { routePath: "" },
       }
     );
     await deleteJobCheckpointState(existingOngoing.jobId);
@@ -2264,6 +2266,32 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
 
   const sanitizedIncidents = sanitizeIncidentEvents(payload.incidents);
 
+  // Offload routePath to Cloudflare R2 (`https://routes.nismara.web.id/job/<jobId>`)
+  // so MongoDB `jobhistories` stores zero coordinate arrays. Non-fatal if R2 is unavailable.
+  const finalRoutePath = (function () {
+    const basePath =
+      Array.isArray(authCp.routePath) && authCp.routePath.length > 0
+        ? authCp.routePath
+        : Array.isArray(driverJob.routePath)
+        ? driverJob.routePath
+        : [];
+    const newPoints = Array.isArray(payload.newRoutePoints)
+      ? payload.newRoutePoints
+      : Array.isArray(payload.routePath)
+      ? payload.routePath
+      : [];
+    return mergeRoutePaths(basePath, newPoints);
+  })();
+
+  const routeUpload =
+    finalRoutePath.length > 0
+      ? await uploadJobRouteToR2({
+          jobId,
+          gameId,
+          points: finalRoutePath,
+        })
+      : { uploaded: false, routePathUrl: null, pointsCount: 0 };
+
   await db.collection("jobhistories").updateOne(
     { _id: driverJob._id },
     {
@@ -2310,19 +2338,8 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
         deliveryRating: hcEval.deliveryRating,
         hardcoreDisqualifyReason: hcEval.disqualifyReason,
         hardcoreStats: hcEval.hardcoreStats,
-        routePath: (function () {
-          const basePath = Array.isArray(authCp.routePath) && authCp.routePath.length > 0
-            ? authCp.routePath
-            : Array.isArray(driverJob.routePath)
-            ? driverJob.routePath
-            : [];
-          const newPoints = Array.isArray(payload.newRoutePoints)
-            ? payload.newRoutePoints
-            : Array.isArray(payload.routePath)
-            ? payload.routePath
-            : [];
-          return mergeRoutePaths(basePath, newPoints);
-        })(),
+        routePathUrl: routeUpload.uploaded ? routeUpload.routePathUrl : null,
+        routePointsCount: routeUpload.pointsCount || 0,
         damage: {
           vehicle: vehicleDmg,
           trailer: effTrailerDmg,
@@ -2348,7 +2365,7 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
         completedAt: evalDate,
         updatedAt: now,
       },
-      $unset: { lockId: "", lockedAt: "" },
+      $unset: { lockId: "", lockedAt: "", routePath: "" },
     }
   );
 
@@ -2564,6 +2581,7 @@ export async function processJobCancel(db, user, payload) {
         error: "CANCELED_BY_DRIVER",
         cancelPenaltyApplied: true,
       },
+      $unset: { routePath: "" },
     },
     { returnDocument: "after", sort: { createdAt: -1 } }
   );
