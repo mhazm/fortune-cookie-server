@@ -7,8 +7,8 @@ import {
   setDriverLastPresence,
   getDriverLastPresence,
   getBatchDriverPresence,
-  getJobCheckpointState,
-  saveJobCheckpointState,
+  getLiveSpeedMonitorState,
+  saveLiveSpeedMonitorState,
 } from "../config/redis.js";
 import { resolveLocationLabel, getCitiesByGame } from "../utils/cityLocator.js";
 import { evaluateServerLiveSpeedSample } from "../services/jobProcessor.js";
@@ -166,8 +166,8 @@ router.post("/telemetry/live", authTracker, async (req, res) => {
       updatedAt: nowIso,
     };
 
-    // Persist live telemetry (30s TTL)
-    await setLiveTelemetry(driverKey, telemetryPacket, 30);
+    // Persist live telemetry (35s TTL — 3.5x safety margin for 10s AFK/Paused heartbeat)
+    await setLiveTelemetry(driverKey, telemetryPacket, 35);
 
     // Update last-known presence (7-day TTL), keeping previous specific city if current fallback is generic
     const prevPresence = await getDriverLastPresence(discordId);
@@ -195,21 +195,30 @@ router.post("/telemetry/live", authTracker, async (req, res) => {
       604800
     );
 
-    // Independent server-side speed cooldown anti-cheat monitor for active job (pure Redis)
+    // Lightweight ephemeral live speed monitor (~150 bytes, 24h TTL, ZERO routePath / AOF not required)
     if (jobId) {
-      const existingCp = await getJobCheckpointState(jobId);
-      if (existingCp && String(existingCp.driverId || "") === discordId) {
-        const updatedCp = evaluateServerLiveSpeedSample(existingCp, {
+      const prevSpd = (await getLiveSpeedMonitorState(jobId)) || {
+        driverId: discordId,
+        maxSpeedKmh: 0,
+        speedCompliance: null,
+      };
+      if (String(prevSpd.driverId || "") === discordId) {
+        const updatedSpd = evaluateServerLiveSpeedSample(prevSpd, {
           speedKmh: speed,
           gameId,
           jobCategory,
           isPaused,
           nowMs,
         });
-        updatedCp.lastPosX = x;
-        updatedCp.lastPosY = y;
-        updatedCp.lastPosZ = z;
-        await saveJobCheckpointState(jobId, updatedCp, 604800);
+        await saveLiveSpeedMonitorState(
+          jobId,
+          {
+            driverId: discordId,
+            maxSpeedKmh: updatedSpd.maxSpeedKmh || 0,
+            speedCompliance: updatedSpd.speedCompliance || null,
+          },
+          86400
+        );
       }
     }
 

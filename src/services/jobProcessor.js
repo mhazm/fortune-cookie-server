@@ -1,9 +1,11 @@
 import { getNextJobId } from "../config/db.js";
 import {
   getJobCheckpointState,
-  saveJobCheckpointState,
   deleteJobCheckpointState,
+  getLiveSpeedMonitorState,
+  deleteLiveSpeedMonitorState,
 } from "../config/redis.js";
+import { verifyOfflineJobChain } from "../utils/clientSecurity.js";
 import {
   isCoachJob,
   getCoachCargoKey,
@@ -25,6 +27,77 @@ const SYSTEM_MANAGER_ID = "NISMARA_TRACKER_SYSTEM";
 const CANCEL_PENALTY_POINTS = 5;
 const MONGO_CHECKPOINT_BACKUP_INTERVAL_MS = 15 * 60 * 1000; // 15 minutes (only while ONGOING)
 const MAX_ROUTE_PATH_POINTS = 15000;
+const MAX_INCIDENT_EVENTS = 200;
+
+/**
+ * Sanitizes trip incident events (`collision` & `fined`) into the exact shape
+ * expected by `nismara-logistics/components/IncidentLogs.tsx`.
+ */
+export function sanitizeIncidentEvents(rawIncidents) {
+  if (!Array.isArray(rawIncidents) || rawIncidents.length === 0) return [];
+  const out = [];
+  for (const ev of rawIncidents) {
+    if (!ev || typeof ev !== "object") continue;
+    if (out.length >= MAX_INCIDENT_EVENTS) break;
+    const rawType = String(ev.event_type || ev.type || "").trim().toLowerCase();
+    const rawTime = ev.created_at || ev.timestamp || new Date().toISOString();
+    const parsedTime = new Date(rawTime);
+    const createdAt = Number.isNaN(parsedTime.getTime())
+      ? new Date().toISOString()
+      : parsedTime.toISOString();
+    const x = Number.isFinite(Number(ev.x)) ? Math.round(Number(ev.x)) : 0;
+    const z = Number.isFinite(Number(ev.z)) ? Math.round(Number(ev.z)) : 0;
+
+    if (rawType === "collision") {
+      const dmg = ev.attributes?.damage || ev.damage || {};
+      const chassisDamage = Math.max(0, Math.round(Number(dmg.chassisDamage || 0) * 10) / 10);
+      const trailersDamage = Math.max(0, Math.round(Number(dmg.trailersDamage || 0) * 10) / 10);
+      const cargoDamage = Math.max(0, Math.round(Number(dmg.cargoDamage || 0) * 10) / 10);
+      const totalDamageDifference = Math.max(
+        0,
+        Math.round(
+          Number(
+            dmg.totalDamageDifference ??
+              chassisDamage + trailersDamage + cargoDamage
+          ) * 10
+        ) / 10
+      );
+      if (totalDamageDifference <= 0) continue;
+      out.push({
+        event_type: "collision",
+        created_at: createdAt,
+        x,
+        z,
+        attributes: {
+          damage: {
+            totalDamageDifference,
+            chassisDamage,
+            trailersDamage,
+            cargoDamage,
+          },
+        },
+      });
+    } else if (rawType === "fined") {
+      const attrs = ev.attributes || {};
+      const offence = String(attrs.offence || ev.offence || "police_fine")
+        .trim()
+        .slice(0, 64);
+      const amount = Math.max(0, Math.round(Number(attrs.amount ?? ev.amount ?? 0)));
+      if (amount <= 0) continue;
+      out.push({
+        event_type: "fined",
+        created_at: createdAt,
+        x,
+        z,
+        attributes: {
+          offence,
+          amount,
+        },
+      });
+    }
+  }
+  return out;
+}
 
 /**
  * Sanitizes route coordinates while preserving the exact `{ x, z, spd }` format
@@ -818,6 +891,36 @@ export async function processJobStart(db, user, payload) {
   const vehicleModel = String(payload.vehicleModel || (isCoach ? "Coach" : "Truck"));
   const vehicleInGameId = String(payload.vehicleInGameId || "");
   const requestedFleetNumber = String(payload.fleetNumber || "");
+  const clientJobUuid = String(payload.clientJobUuid || "").trim().slice(0, 64);
+
+  // Idempotency fast-path by clientJobUuid (if client retried /jobs/start)
+  if (clientJobUuid) {
+    const existingByUuid = await db.collection("jobhistories").findOne({
+      guildId: NISMARA_GUILD_ID,
+      driverId: discordId,
+      clientJobUuid,
+    });
+    if (existingByUuid) {
+      return {
+        resumed: true,
+        jobId: String(existingByUuid.jobId),
+        clientJobUuid,
+        gameId: String(existingByUuid.gameId || gameId),
+        game: existingByUuid.game || gameName,
+        jobCategory: existingByUuid.jobCategory || jobCategory,
+        totalPassengers: existingByUuid.totalPassengers || totalPassengers,
+        stops: existingByUuid.stops || stops,
+        lockedCargoPrice: existingByUuid.lockedCargoPrice ?? (isCoach ? 2.0 : 1.5),
+        isSpecialContract: Boolean(existingByUuid.isSpecialContract),
+        gameMode: existingByUuid.gameMode || gameMode,
+        fleetNumber: existingByUuid.fleet_data?.fleet_number || "",
+        isHardcoreEligibleAtStart: existingByUuid.isHardcoreEligibleAtStart ?? true,
+        hardcoreDisqualified: Boolean(existingByUuid.hardcoreDisqualified),
+        hardcoreDisqualifyReason: existingByUuid.hardcoreDisqualifyReason || "",
+        checkpoint: existingByUuid.checkpoint || null,
+      };
+    }
+  }
 
   // Check if driver already has an ONGOING job in this game
   let autoCanceledJob = null;
@@ -1111,6 +1214,7 @@ export async function processJobStart(db, user, payload) {
   const newJobDoc = {
     guildId: NISMARA_GUILD_ID,
     jobId: jobId,
+    ...(clientJobUuid ? { clientJobUuid } : {}),
     driverId: discordId,
     truckyId: truckyId,
     gameId: gameId,
@@ -1178,32 +1282,6 @@ export async function processJobStart(db, user, payload) {
 
   await db.collection("jobhistories").insertOne(newJobDoc);
 
-  // Seed Redis authoritative checkpoint state immediately so checkpoints & live speed tracking need 0 MongoDB reads
-  await saveJobCheckpointState(
-    jobId,
-    mergeCheckpointMonotonic(
-      null,
-      {
-        jobCategory,
-        stops,
-        hardcoreDisqualified: !isHardcoreEligibleAtStart,
-        hardcoreDisqualifyReason: isHardcoreEligibleAtStart
-          ? ""
-          : startDisqualifyReasons.join("; "),
-      },
-      {
-        jobId,
-        driverId: discordId,
-        gameId,
-        jobCategory,
-        stops,
-        startedAtMs: now.getTime(),
-        lastMongoBackupAt: now.getTime(),
-        nowIso: now.toISOString(),
-      }
-    )
-  );
-
   console.log(
     `[Job Start] Job #${jobId} (${jobCategory}) started by ${user.name} (${discordId}) | ${sourceCity} -> ${destinationCity} | Mode: ${gameMode} | Fleet: ${fleetDataObj.fleet_number || "Rental/None"} | Hardcore at Start: ${isHardcoreEligibleAtStart ? "YES" : "NO (" + startDisqualifyReasons.join("; ") + ")"}`
   );
@@ -1260,19 +1338,55 @@ export async function processJobStart(db, user, payload) {
  */
 export async function processJobComplete(db, user, payload) {
   const discordId = String(user.discordId || "");
-  const truckyId = String(user.truckyId || "0");
   const gameId = normalizeGameId(payload.gameId);
-  const gameName = mapGameName(gameId);
   const reqJobId = payload.jobId ? String(payload.jobId) : "";
+  const clientJobUuid = String(payload.clientJobUuid || "").trim().slice(0, 64);
 
-  // Find target ONGOING job (by jobId if known, else latest ONGOING job for this driver + gameId)
+  // Idempotency fast-path if clientJobUuid already finalized
+  if (clientJobUuid) {
+    const existingByUuid = await db.collection("jobhistories").findOne({
+      guildId: NISMARA_GUILD_ID,
+      driverId: discordId,
+      clientJobUuid,
+      jobStatus: "COMPLETED",
+    });
+    if (existingByUuid) {
+      return {
+        alreadySynced: true,
+        jobId: String(existingByUuid.jobId),
+        tracker: "Nismara",
+        jobCategory: existingByUuid.jobCategory || "truck",
+        gameId: String(existingByUuid.gameId || gameId),
+        game: existingByUuid.game || mapGameName(gameId),
+        gameMode: existingByUuid.gameMode || "sp",
+        statsType: existingByUuid.statsType || "Real Miles",
+        distanceKm: Number(existingByUuid.distanceKm || 0),
+        durationSeconds: Number(existingByUuid.durationSeconds || 0),
+        revenue: Number(existingByUuid.revenue || 0),
+        nc: existingByUuid.nc || {},
+        ncCost: existingByUuid.ncCost || {},
+        xp: existingByUuid.xp || {},
+        penalty: existingByUuid.penalty || {},
+        fleetNumber: existingByUuid.fleet_data?.fleet_number || "",
+        isHardcore: Boolean(existingByUuid.isHardcore),
+        hardcoreEligible: Boolean(existingByUuid.isHardcore),
+        hardcorePoints: Number(existingByUuid.hardcorePoints || 0),
+        deliveryStars: Number(existingByUuid.hardcoreRating || 0),
+        hardcoreDisqualifyReason: existingByUuid.hardcoreDisqualifyReason || "",
+      };
+    }
+  }
+
+  // Find target ONGOING job (by clientJobUuid, jobId, or latest ONGOING job for this driver + gameId)
   const filter = {
     guildId: NISMARA_GUILD_ID,
     driverId: discordId,
     gameId: gameId,
     jobStatus: "ONGOING",
   };
-  if (reqJobId) {
+  if (clientJobUuid) {
+    filter.clientJobUuid = clientJobUuid;
+  } else if (reqJobId) {
     filter.jobId = reqJobId;
   }
 
@@ -1280,7 +1394,7 @@ export async function processJobComplete(db, user, payload) {
   const now = new Date();
   const lockExpiry = new Date(Date.now() - 5 * 60 * 1000);
 
-  const jobLockResult = await db.collection("jobhistories").findOneAndUpdate(
+  let jobLockResult = await db.collection("jobhistories").findOneAndUpdate(
     {
       ...filter,
       $or: [
@@ -1299,10 +1413,60 @@ export async function processJobComplete(db, user, payload) {
     { returnDocument: "after", sort: { createdAt: -1 } }
   );
 
+  // Fallback if clientJobUuid was not stamped on an older ONGOING doc
+  if (!(jobLockResult?.value || jobLockResult) && clientJobUuid && reqJobId) {
+    jobLockResult = await db.collection("jobhistories").findOneAndUpdate(
+      {
+        guildId: NISMARA_GUILD_ID,
+        driverId: discordId,
+        gameId: gameId,
+        jobId: reqJobId,
+        jobStatus: "ONGOING",
+        $or: [
+          { status: "ongoing" },
+          { status: "failed" },
+          { status: "processing", lockedAt: { $lt: lockExpiry } },
+        ],
+      },
+      {
+        $set: {
+          status: "processing",
+          lockId: lockId,
+          lockedAt: now,
+          clientJobUuid,
+        },
+      },
+      { returnDocument: "after", sort: { createdAt: -1 } }
+    );
+  }
+
   const driverJob = jobLockResult?.value || jobLockResult;
   if (!driverJob || driverJob.lockId !== lockId) {
     throw new Error("No active ONGOING job found or job is already being processed.");
   }
+
+  return finalizeDriverJob(db, user, driverJob, payload, {
+    evaluationDate: now,
+    offlineSynced: false,
+    syncedAt: null,
+  });
+}
+
+/**
+ * Shared atomic job finalization pipeline used by both `/jobs/complete` (online)
+ * and `/jobs/sync-offline` (Local-First Write-Ahead Outbox).
+ */
+async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
+  const discordId = String(user.discordId || "");
+  const truckyId = String(user.truckyId || "0");
+  const gameId = normalizeGameId(payload.gameId || driverJob.gameId);
+  const gameName = mapGameName(gameId);
+  const now = new Date();
+  const evalDate = options.evaluationDate instanceof Date && !Number.isNaN(options.evaluationDate.getTime())
+    ? options.evaluationDate
+    : now;
+  const offlineSynced = Boolean(options.offlineSynced);
+  const syncedAt = offlineSynced ? options.syncedAt || now : null;
 
   const jobId = String(driverJob.jobId);
   const gameMode = normalizeGameMode(
@@ -1315,21 +1479,30 @@ export async function processJobComplete(db, user, payload) {
     cargoId: driverJob.cargoId,
   });
 
-  // Hydrate authoritative server-side Redis checkpoint (Anti-Cheat High-Water Mark)
-  const redisCp = await getJobCheckpointState(jobId);
+  // Merge lightweight ephemeral Redis live-speed monitor (if available) + MongoDB checkpoint
+  const liveSpdState = await getLiveSpeedMonitorState(jobId);
   const mongoBaseCp = driverJob.checkpoint
     ? { ...driverJob.checkpoint, routePath: driverJob.routePath || [] }
     : { routePath: driverJob.routePath || [] };
-  const authCp = mergeCheckpointMonotonic(mongoBaseCp, redisCp || {}, {
-    jobId,
-    driverId: discordId,
-    gameId,
-    jobCategory: isCoachPrelim ? "coach" : "truck",
-    stops: driverJob.stops || [],
-    hardcoreDisqualified: driverJob.hardcoreDisqualified,
-    hardcoreDisqualifyReason: driverJob.hardcoreDisqualifyReason,
-    startedAtMs: driverJob.startedAt ? new Date(driverJob.startedAt).getTime() : now.getTime(),
-  });
+  const authCp = mergeCheckpointMonotonic(
+    mongoBaseCp,
+    liveSpdState && String(liveSpdState.driverId || "") === discordId
+      ? {
+          maxSpeedKmh: liveSpdState.maxSpeedKmh || 0,
+          speedCompliance: liveSpdState.speedCompliance || null,
+        }
+      : {},
+    {
+      jobId,
+      driverId: discordId,
+      gameId,
+      jobCategory: isCoachPrelim ? "coach" : "truck",
+      stops: driverJob.stops || [],
+      hardcoreDisqualified: driverJob.hardcoreDisqualified,
+      hardcoreDisqualifyReason: driverJob.hardcoreDisqualifyReason,
+      startedAtMs: driverJob.startedAt ? new Date(driverJob.startedAt).getTime() : evalDate.getTime(),
+    }
+  );
 
   // Ensure downstream evaluateHardcore sees the authoritative latched state
   if (authCp.hardcoreDisqualified) {
@@ -1364,7 +1537,7 @@ export async function processJobComplete(db, user, payload) {
   );
   const elapsedRealSec = Math.max(
     durationSeconds,
-    Math.round((now.getTime() - new Date(driverJob.startedAt || now).getTime()) / 1000)
+    Math.round((evalDate.getTime() - new Date(driverJob.startedAt || evalDate).getTime()) / 1000)
   );
   const maxAllowedKm =
     plannedKm > 0
@@ -1480,12 +1653,12 @@ export async function processJobComplete(db, user, payload) {
   const hasNismaraPlus = Boolean(
     user.nismaraplus?.status &&
       user.nismaraplus?.expiredAt &&
-      new Date(user.nismaraplus.expiredAt) > now
+      new Date(user.nismaraplus.expiredAt) > evalDate
   );
   const hasInsurance = Boolean(
     user.insurance?.status &&
       user.insurance?.expiredAt &&
-      new Date(user.insurance.expiredAt) > now
+      new Date(user.insurance.expiredAt) > evalDate
   );
 
   if (hasNismaraPlus) {
@@ -1674,16 +1847,17 @@ export async function processJobComplete(db, user, payload) {
   // =========================================================================
   const statsType = getSpeedCategory(maxSpeedKmh, gameId, jobCategory, speedCompliance);
 
-  // Anti-Repetitive Route check (same driver, same source & destination in last 24 hours)
-  const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  // Anti-Repetitive Route check (same driver, same source & destination in last 24 hours relative to evalDate)
+  const twentyFourHoursAgo = new Date(evalDate.getTime() - 24 * 60 * 60 * 1000);
   const recentJobSameRoute = await db.collection("jobhistories").findOne(
     {
+      _id: { $ne: driverJob._id },
       driverId: discordId,
       sourceCity: driverJob.sourceCity,
       destinationCity: driverJob.destinationCity,
       jobCategory: jobCategory,
       status: "completed",
-      completedAt: { $gte: twentyFourHoursAgo },
+      completedAt: { $gte: twentyFourHoursAgo, $lte: evalDate },
     },
     { projection: { _id: 1 } }
   );
@@ -1783,15 +1957,28 @@ export async function processJobComplete(db, user, payload) {
     reward.hardcore = Math.round(rewardJob * bonusMult);
   }
 
-  // Active NC Event Multiplier (Silvia multi-event + division + Driving Score Grade A/S parity)
-  const activeEvents = await db
-    .collection("ncevents")
-    .find({
-      guildId: NISMARA_GUILD_ID,
-      isActive: true,
-      endAt: { $gt: now },
-    })
-    .toArray();
+  // Active NC Event Multiplier (evaluated against original `evalDate` so offline sync cannot hoard jobs into a future event)
+  const eventFilter = offlineSynced
+    ? {
+        guildId: NISMARA_GUILD_ID,
+        endAt: { $gt: evalDate },
+        $or: [
+          { startAt: { $exists: false } },
+          { startAt: null },
+          { startAt: { $lte: evalDate } },
+        ],
+      }
+    : {
+        guildId: NISMARA_GUILD_ID,
+        isActive: true,
+        endAt: { $gt: evalDate },
+        $or: [
+          { startAt: { $exists: false } },
+          { startAt: null },
+          { startAt: { $lte: evalDate } },
+        ],
+      };
+  const activeEvents = await db.collection("ncevents").find(eventFilter).toArray();
 
   let isActiveEvent = false;
   if (activeEvents.length > 0) {
@@ -1840,12 +2027,12 @@ export async function processJobComplete(db, user, payload) {
     }
   }
 
-  // Individual User NC Boost Voucher
+  // Individual User NC Boost Voucher (evaluated against `evalDate`)
   let userBoostMultiplier = 0;
   if (
     user.ncBoost?.active &&
     user.ncBoost?.expiredAt &&
-    new Date(user.ncBoost.expiredAt) > now
+    new Date(user.ncBoost.expiredAt) > evalDate
   ) {
     userBoostMultiplier = Number(user.ncBoost.multiplier || 0);
     if (userBoostMultiplier > 0) {
@@ -2075,11 +2262,14 @@ export async function processJobComplete(db, user, payload) {
     statsType === "Invalid Stats" ||
     Number(payload.speedingSeconds || 0) > 0;
 
+  const sanitizedIncidents = sanitizeIncidentEvents(payload.incidents);
+
   await db.collection("jobhistories").updateOne(
     { _id: driverJob._id },
     {
       $set: {
         tracker: "Nismara",
+        ...(offlineSynced ? { offlineSynced: true, syncedAt } : {}),
         gameId: gameId,
         game: gameName,
         gameMode: gameMode,
@@ -2150,19 +2340,21 @@ export async function processJobComplete(db, user, payload) {
           amount: taxAmount,
         },
         fines_events: finesEvents,
+        incidents: sanitizedIncidents,
         discount: discount,
         xp: xp,
         maintenance_penalty: maintenancePenaltyAmount,
         penalty: penalty,
-        completedAt: now,
+        completedAt: evalDate,
         updatedAt: now,
       },
       $unset: { lockId: "", lockedAt: "" },
     }
   );
 
-  // Clean up ephemeral Redis checkpoint after final commit to MongoDB Atlas
+  // Clean up ephemeral Redis live speed monitor after final commit to MongoDB Atlas
   await deleteJobCheckpointState(jobId);
+  await deleteLiveSpeedMonitorState(jobId);
 
   // Update Special Contract progress if applicable (separated by contractCategory like Silvia)
   if (isSpecialContract) {
@@ -2297,10 +2489,12 @@ export async function processJobComplete(db, user, payload) {
     drivingScore,
     totalPointsBefore,
     currentPenaltyPoints,
-    completedAt: now,
+    completedAt: evalDate,
   }).catch((err) => console.error("[Discord Notify Complete Error]:", err.message));
 
   return {
+    synced: true,
+    offlineSynced,
     jobId,
     tracker: "Nismara",
     jobCategory,
@@ -2555,15 +2749,474 @@ export async function processJobCheckpoint(db, user, payload) {
     backedUpToMongo = true;
   }
 
-  // Persist authoritative checkpoint state to Redis (TTL 7 days)
-  await saveJobCheckpointState(resolvedJobId, merged, 604800);
-
   return {
     saved: true,
-    storage: backedUpToMongo ? "redis+mongo_backup" : "redis",
+    storage: backedUpToMongo ? "mongo_backup" : "noop_local_first",
     jobId: resolvedJobId,
     savedAt: now.toISOString(),
   };
+}
+
+/**
+ * 5. SYNC OFFLINE / WRITE-AHEAD OUTBOX JOB (`POST /api/tracker/jobs/sync-offline`)
+ * Verifies the client's HMAC Hash Chain (`journalProof`), enforces atomic `clientJobUuid`
+ * idempotency (0% risk of double NC/XP/wear/DM), evaluates historical events/boosts against
+ * original `completedAt`, and runs the full completion or cancellation pipeline.
+ */
+export async function processOfflineJobSync(db, user, payload, token) {
+  const discordId = String(user.discordId || "");
+  const truckyId = String(user.truckyId || "0");
+  const clientJobUuid = String(payload.clientJobUuid || payload.journalProof?.clientJobUuid || "")
+    .trim()
+    .slice(0, 64);
+
+  if (!clientJobUuid || clientJobUuid.length < 8) {
+    const err = new Error("Missing or invalid clientJobUuid for offline job sync.");
+    err.statusCode = 400;
+    err.errorCode = "MISSING_CLIENT_JOB_UUID";
+    throw err;
+  }
+
+  // 1. Idempotency fast-path: if already COMPLETED or CANCELED, return safe success immediately
+  const existingFinal = await db.collection("jobhistories").findOne({
+    guildId: NISMARA_GUILD_ID,
+    driverId: discordId,
+    clientJobUuid,
+    jobStatus: { $in: ["COMPLETED", "CANCELED"] },
+  });
+  if (existingFinal) {
+    return {
+      synced: true,
+      alreadySynced: true,
+      offlineSynced: Boolean(existingFinal.offlineSynced),
+      jobId: String(existingFinal.jobId),
+      clientJobUuid,
+      jobStatus: existingFinal.jobStatus,
+      canceled: existingFinal.jobStatus === "CANCELED",
+      distanceKm: Number(existingFinal.distanceKm || 0),
+      revenue: Number(existingFinal.revenue || 0),
+      isHardcore: Boolean(existingFinal.isHardcore),
+      hardcorePoints: Number(existingFinal.hardcorePoints || 0),
+      deliveryStars: Number(existingFinal.hardcoreRating || 0),
+      fleetNumber: existingFinal.fleet_data?.fleet_number || "",
+      hardcoreDisqualifyReason: existingFinal.hardcoreDisqualifyReason || "",
+    };
+  }
+
+  // 2. Cryptographic Hash Chain Verification (`journalProof`)
+  const proofCheck = verifyOfflineJobChain(payload.journalProof, payload, token);
+  if (!proofCheck.ok) {
+    const err = new Error(proofCheck.error || "Invalid offline job proof.");
+    err.statusCode = 403;
+    err.errorCode = "INVALID_JOB_PROOF";
+    throw err;
+  }
+
+  const now = new Date();
+  const startedAtDate = new Date(proofCheck.startedAtSec * 1000);
+  const rawCompletedAt = new Date(proofCheck.endedAtSec * 1000);
+  const completedAtDate = rawCompletedAt > now ? now : rawCompletedAt;
+
+  // 3. Plausibility guard (account for ETS2/ATS ~1:19–1:20 map scale: 180 km/h = ~3,600 in-game km/real-hour)
+  // Reject physically impossible instant teleportation (> 5,000 in-game km per real-world hour over > 200 km)
+  const rawDistKm = Number(payload.distanceKm || 0);
+  const rawDurSec = Math.max(
+    1,
+    Math.round(Number(payload.durationSeconds || Math.floor(proofCheck.totalMonoMs / 1000) || 1))
+  );
+  if (proofCheck.endEvent === "complete" && rawDistKm > 200) {
+    const inGameKmPerRealHour = (rawDistKm / rawDurSec) * 3600;
+    if (inGameKmPerRealHour > 5000) {
+      const err = new Error(
+        `Offline job plausibility failed: ${Math.round(inGameKmPerRealHour)} in-game km/real-hour over ${Math.round(rawDistKm)} km.`
+      );
+      err.statusCode = 403;
+      err.errorCode = "INVALID_JOB_PROOF";
+      throw err;
+    }
+  }
+
+  const gameId = normalizeGameId(payload.gameId);
+  const gameName = mapGameName(gameId);
+  const gameMode = normalizeGameMode(payload.gameMode);
+  const isCoach = isCoachJob({
+    jobCategory: payload.jobCategory,
+    marketType: payload.marketType,
+    cargoId: payload.cargoId,
+  });
+  const jobCategory = isCoach ? "coach" : "truck";
+  const marketType = formatMarketType(payload.marketType, isCoach);
+  const stops = isCoach ? mapJobStops(payload.stops) : [];
+  const totalPassengers = isCoach
+    ? calcTotalPassengers(stops) || Math.round(Number(payload.totalPassengers || 0))
+    : 0;
+  const coachRouteFingerprint = String(payload.coachRouteFingerprint || "");
+
+  const sourceCity = String(payload.sourceCity || stops[0]?.name || "Unknown");
+  const destinationCity = String(
+    payload.destinationCity || stops[stops.length - 1]?.name || "Unknown"
+  );
+  const sourceCompany = String(
+    payload.sourceCompany || (isCoach ? stops[0]?.typeName || "City" : "Unknown")
+  );
+  const destinationCompany = String(
+    payload.destinationCompany ||
+      (isCoach ? stops[stops.length - 1]?.typeName || "City" : "Unknown")
+  );
+  const cargoId = isCoach ? "Passengers" : String(payload.cargoId || "unknown_cargo");
+  const cargoName = isCoach ? "Passengers" : String(payload.cargoName || "Freight Cargo");
+  const cargoMassTons = isCoach ? 0 : Math.round(Number(payload.cargoMassTons || 0));
+  const plannedDistanceKm = Math.round(Number(payload.plannedDistanceKm || 0));
+  const vehicleBrand = String(payload.vehicleBrand || "Unknown");
+  const vehicleModel = String(payload.vehicleModel || (isCoach ? "Coach" : "Truck"));
+  const vehicleInGameId = String(payload.vehicleInGameId || "");
+  const requestedFleetNumber = String(payload.fleetNumber || "");
+
+  const lockId = `offline-sync-${process.pid}-${Date.now()}`;
+  const lockExpiry = new Date(Date.now() - 5 * 60 * 1000);
+
+  // 4. Try to atomically claim an existing ONGOING document (driver was online at Start, offline at Finish)
+  let driverJob = null;
+  const existingLockByUuid = await db.collection("jobhistories").findOneAndUpdate(
+    {
+      guildId: NISMARA_GUILD_ID,
+      driverId: discordId,
+      clientJobUuid,
+      jobStatus: "ONGOING",
+      $or: [
+        { status: "ongoing" },
+        { status: "failed" },
+        { status: "processing", lockedAt: { $lt: lockExpiry } },
+      ],
+    },
+    {
+      $set: {
+        status: "processing",
+        lockId,
+        lockedAt: now,
+      },
+    },
+    { returnDocument: "after" }
+  );
+  driverJob = existingLockByUuid?.value || existingLockByUuid;
+
+  if (!driverJob && payload.jobId) {
+    const existingLockByJobId = await db.collection("jobhistories").findOneAndUpdate(
+      {
+        guildId: NISMARA_GUILD_ID,
+        driverId: discordId,
+        gameId,
+        jobId: String(payload.jobId),
+        jobStatus: "ONGOING",
+        $or: [
+          { status: "ongoing" },
+          { status: "failed" },
+          { status: "processing", lockedAt: { $lt: lockExpiry } },
+        ],
+      },
+      {
+        $set: {
+          status: "processing",
+          lockId,
+          lockedAt: now,
+          clientJobUuid,
+        },
+      },
+      { returnDocument: "after" }
+    );
+    driverJob = existingLockByJobId?.value || existingLockByJobId;
+  }
+
+  // 5. If 100% offline from Start to Finish, create the locked jobhistories document atomically
+  if (!driverJob) {
+    const jobId = await getNextJobId();
+    const gameIdNum = Number(gameId);
+    const cargoLookupId = isCoach ? getCoachCargoKey({ marketType }) : cargoId;
+
+    let cargo = await db.collection("cargos").findOne({
+      in_game_id: cargoLookupId,
+      $or: [{ game_id: gameIdNum }, { game_id: gameId }],
+    });
+    if (!cargo && isCoach) {
+      cargo = await db.collection("cargos").findOne({
+        in_game_id: "Passengers",
+        $or: [{ game_id: gameIdNum }, { game_id: gameId }],
+      });
+    }
+    if (!cargo) {
+      const defaultPrice = isCoach ? 2.0 : 1.5;
+      const newCargoDoc = {
+        id: String(Date.now()),
+        name: isCoach ? marketType : cargoName,
+        in_game_id: cargoLookupId,
+        game_id: gameIdNum,
+        mass: cargoMassTons * 1000,
+        volume: 1,
+        price_per_km: defaultPrice,
+        price_per_km_with_market_change: defaultPrice,
+        market_demand: 0,
+        job_count: 1,
+        enabled: !isCoach,
+        category: isCoach ? "coach" : "cargo",
+        createdAt: startedAtDate,
+        updatedAt: now,
+      };
+      const insertCargoRes = await db.collection("cargos").insertOne(newCargoDoc);
+      cargo = { ...newCargoDoc, _id: insertCargoRes.insertedId };
+    }
+
+    const lockedCargoPrice =
+      cargo.price_per_km_with_market_change ?? cargo.price_per_km ?? (isCoach ? 2.0 : 1.5);
+
+    // Check Special Contract
+    let isSpecialContract = false;
+    if (isCoach) {
+      const activeCoachContract = await db.collection("contracts").findOne({
+        guildId: NISMARA_GUILD_ID,
+        gameId,
+        contractCategory: "coach",
+        isActive: true,
+      });
+      if (activeCoachContract) {
+        const check = matchesCoachContract(
+          { sourceCity, destinationCity, marketType },
+          stops,
+          activeCoachContract
+        );
+        if (check.matched) isSpecialContract = true;
+      }
+    } else {
+      const activeContract = await db.collection("contracts").findOne({
+        guildId: NISMARA_GUILD_ID,
+        gameId,
+        isActive: true,
+        $or: [{ contractCategory: "truck" }, { contractCategory: { $exists: false } }],
+      });
+      if (activeContract && activeContract.companyName) {
+        const targetCompany = activeContract.companyName.toLowerCase();
+        if (
+          sourceCompany.toLowerCase() === targetCompany ||
+          destinationCompany.toLowerCase() === targetCompany
+        ) {
+          isSpecialContract = true;
+        }
+      }
+    }
+
+    const matchedFleet = await resolveDriverFleet(
+      db,
+      user,
+      requestedFleetNumber,
+      vehicleInGameId,
+      gameId
+    );
+    const fleetDataObj = matchedFleet
+      ? {
+          fleet_id: matchedFleet._id,
+          fleet_number: matchedFleet.fleet_number || null,
+          fleet_name: matchedFleet.modelInfo?.name || matchedFleet.fleet_name || null,
+          in_game_id: matchedFleet.modelInfo?.in_game_id || vehicleInGameId || null,
+        }
+      : {
+          fleet_id: null,
+          fleet_number: null,
+          fleet_name: null,
+          in_game_id: null,
+        };
+
+    const hcSettings = payload.hardcoreSettings || {};
+    const hasForbiddenMods = Boolean(payload.hasForbiddenMods);
+    const settingsValidAtStart = Boolean(
+      hcSettings.trafficOk &&
+        hcSettings.fatigueOk &&
+        hcSettings.policeOk &&
+        hcSettings.parkingOk &&
+        hcSettings.roadEventsOk &&
+        hcSettings.rainProbOk &&
+        (isCoach || hcSettings.advancedCouplingOk) &&
+        hcSettings.fuelSimOk &&
+        hcSettings.airBrakeOk
+    );
+    const startDisqualifyReasons = [];
+    if (hasForbiddenMods) startDisqualifyReasons.push("Forbidden Mod Detected at Job Start");
+    if (!settingsValidAtStart) {
+      startDisqualifyReasons.push(
+        isCoach
+          ? "Game Profile Settings Incomplete at Job Start (8 Required)"
+          : "Game Profile Settings Incomplete at Job Start (9 Required)"
+      );
+    }
+    const isHardcoreEligibleAtStart = startDisqualifyReasons.length === 0;
+
+    const newOfflineDoc = {
+      guildId: NISMARA_GUILD_ID,
+      jobId,
+      clientJobUuid,
+      driverId: discordId,
+      truckyId,
+      gameId,
+      tracker: "Nismara",
+      offlineSynced: true,
+      syncedAt: now,
+      status: "processing",
+      lockId,
+      lockedAt: now,
+      jobStatus: "ONGOING",
+      game: gameName,
+      gameMode,
+      marketType,
+      jobCategory,
+      totalPassengers,
+      stops,
+      coachRouteFingerprint: coachRouteFingerprint || null,
+      sourceCity,
+      destinationCity,
+      sourceCompany,
+      destinationCompany,
+      cargoId,
+      cargoName,
+      cargoMass: cargoMassTons,
+      plannedDistanceKm,
+      startedAt: startedAtDate,
+      vehicle: { brand: vehicleBrand, model: vehicleModel },
+      fleet_data: fleetDataObj,
+      vehicleId: matchedFleet ? String(matchedFleet.id || matchedFleet._id) : null,
+      vehicleRentCost: 0,
+      rentPricePerKm: 0,
+      rentShareRate: 0,
+      marketFuelPricePerL: 0,
+      isHardcore: false,
+      hardcoreRating: 0,
+      isHardcoreEligibleAtStart,
+      hardcoreDisqualified: !isHardcoreEligibleAtStart,
+      hardcoreDisqualifyReason: isHardcoreEligibleAtStart
+        ? null
+        : startDisqualifyReasons.join("; "),
+      hardcoreSettingsAtStart: hcSettings,
+      hasForbiddenModsAtStart: hasForbiddenMods,
+      lateDelivery: false,
+      maxSpeedKmh: 0,
+      averageSpeedKmh: 0,
+      speeding: false,
+      totalSpeedingTime: 0,
+      autoPark: false,
+      ncCost: { rentShare: 0 },
+      discount: { nismaraplus: 0, insurance: 0, total: 0 },
+      maintenance_penalty: 0,
+      isSpecialContract,
+      cancelPenaltyApplied: false,
+      fines_events: [],
+      incidents: [],
+      lockedCargoPrice,
+      createdAt: startedAtDate,
+      updatedAt: now,
+      __v: 0,
+    };
+
+    try {
+      const insertRes = await db.collection("jobhistories").insertOne(newOfflineDoc);
+      driverJob = { ...newOfflineDoc, _id: insertRes.insertedId };
+    } catch (insertErr) {
+      // Handle simultaneous millisecond duplicate race on unique clientJobUuid index
+      if (insertErr?.code === 11000) {
+        const dup = await db.collection("jobhistories").findOne({
+          guildId: NISMARA_GUILD_ID,
+          driverId: discordId,
+          clientJobUuid,
+        });
+        if (dup && ["COMPLETED", "CANCELED"].includes(dup.jobStatus)) {
+          return {
+            synced: true,
+            alreadySynced: true,
+            offlineSynced: true,
+            jobId: String(dup.jobId),
+            clientJobUuid,
+            jobStatus: dup.jobStatus,
+            canceled: dup.jobStatus === "CANCELED",
+            revenue: Number(dup.revenue || 0),
+          };
+        }
+        const err = new Error("Offline job is currently being synced by another request.");
+        err.statusCode = 409;
+        err.errorCode = "SYNC_IN_PROGRESS";
+        throw err;
+      }
+      throw insertErr;
+    }
+  }
+
+  // 6. Terminal Branch A: CANCELED
+  if (proofCheck.endEvent === "cancel") {
+    const cancelRes = await db.collection("jobhistories").findOneAndUpdate(
+      { _id: driverJob._id, lockId, cancelPenaltyApplied: { $ne: true } },
+      {
+        $set: {
+          jobStatus: "CANCELED",
+          status: "completed",
+          offlineSynced: true,
+          syncedAt: now,
+          completedAt: completedAtDate,
+          updatedAt: now,
+          error: "CANCELED_BY_DRIVER",
+          cancelPenaltyApplied: true,
+          incidents: sanitizeIncidentEvents(payload.incidents),
+        },
+        $unset: { lockId: "", lockedAt: "" },
+      },
+      { returnDocument: "after" }
+    );
+    const canceledDoc = cancelRes?.value || cancelRes;
+    if (!canceledDoc) {
+      return {
+        synced: true,
+        alreadySynced: true,
+        canceled: true,
+        jobId: String(driverJob.jobId),
+        clientJobUuid,
+      };
+    }
+
+    await deleteJobCheckpointState(canceledDoc.jobId);
+    await deleteLiveSpeedMonitorState(canceledDoc.jobId);
+
+    await db.collection("pointhistories").insertOne({
+      guildId: NISMARA_GUILD_ID,
+      userId: discordId,
+      points: CANCEL_PENALTY_POINTS,
+      managerId: SYSTEM_MANAGER_ID,
+      type: "add",
+      reason: `[Job: ${canceledDoc.jobId}] Cancel Job Penalty (Offline Sync)`,
+      createdAt: completedAtDate,
+    });
+    await db.collection("points").findOneAndUpdate(
+      { guildId: NISMARA_GUILD_ID, userId: discordId },
+      { $inc: { totalPoints: CANCEL_PENALTY_POINTS } },
+      { upsert: true }
+    );
+
+    notifyJobCanceled(db, {
+      discordId,
+      jobId: String(canceledDoc.jobId),
+      points: CANCEL_PENALTY_POINTS,
+      reason: `Pinalti Pembatalan Pekerjaan: Job #${canceledDoc.jobId} dibatalkan sebelum selesai.`,
+    }).catch((err) => console.error("[Discord Notify Offline Cancel Error]:", err.message));
+
+    return {
+      synced: true,
+      offlineSynced: true,
+      canceled: true,
+      jobId: String(canceledDoc.jobId),
+      clientJobUuid,
+      penaltyPointsAdded: CANCEL_PENALTY_POINTS,
+    };
+  }
+
+  // 7. Terminal Branch B: COMPLETED -> Full economy, Hardcore, Incidents, DM & PDF pipeline
+  return finalizeDriverJob(db, user, driverJob, payload, {
+    evaluationDate: completedAtDate,
+    offlineSynced: true,
+    syncedAt: now,
+  });
 }
 
 

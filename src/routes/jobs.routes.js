@@ -6,6 +6,7 @@ import {
   processJobComplete,
   processJobCancel,
   processJobCheckpoint,
+  processOfflineJobSync,
 } from "../services/jobProcessor.js";
 
 const router = express.Router();
@@ -92,6 +93,35 @@ router.post("/jobs/cancel", authTracker, async (req, res) => {
     return res.status(500).json({
       success: false,
       error: err.message || "Failed to cancel job.",
+    });
+  }
+});
+
+/**
+ * POST /api/tracker/jobs/sync-offline
+ * Verifies locally recorded HMAC Hash Chain (`journalProof`) and processes a completed
+ * or canceled job from the client Write-Ahead Outbox (idempotent by `clientJobUuid`).
+ */
+router.post("/jobs/sync-offline", authTracker, async (req, res) => {
+  try {
+    const result = await processOfflineJobSync(
+      req.db,
+      req.driverUser,
+      req.body || {},
+      req.trackerToken || ""
+    );
+    await invalidateDriverMeCache(String(req.driverUser._id));
+    return res.json({
+      success: true,
+      data: result,
+    });
+  } catch (err) {
+    const statusCode = Number(err.statusCode || 400);
+    console.error("[POST /api/tracker/jobs/sync-offline Error]:", err.message || err);
+    return res.status(statusCode).json({
+      success: false,
+      ...(err.errorCode ? { errorCode: err.errorCode } : {}),
+      error: err.message || "Failed to sync offline job.",
     });
   }
 });

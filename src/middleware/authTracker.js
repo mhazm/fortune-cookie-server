@@ -278,6 +278,7 @@ export async function authTracker(req, res, next) {
     );
 
     req.driverUser = user;
+    req.trackerToken = token;
     req.db = db;
     next();
   } catch (err) {

@@ -25,6 +25,23 @@ export async function connectDB() {
     });
     isConnected = true;
     console.log("[MongoDB] Persistent Connection Pool established.");
+
+    // Ensure partial unique index for atomic idempotency of offline/online clientJobUuid
+    mongoose.connection.db
+      .collection("jobhistories")
+      .createIndex(
+        { guildId: 1, driverId: 1, clientJobUuid: 1 },
+        {
+          name: "uniq_jobhistories_client_uuid",
+          unique: true,
+          partialFilterExpression: { clientJobUuid: { $type: "string" } },
+          background: true,
+        }
+      )
+      .catch((idxErr) => {
+        console.warn("[MongoDB] clientJobUuid index warning:", idxErr.message);
+      });
+
     return mongoose.connection.db;
   } catch (err) {
     console.error("[MongoDB] Connection Error:", err);

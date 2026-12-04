@@ -347,29 +347,41 @@ export async function shouldFlushDeviceHeartbeat(
 }
 
 /**
- * Retrieves an active job's authoritative checkpoint state from Redis (or memory fallback).
- * Key: `cp:job:<jobId>`
+ * Legacy 7-day Redis checkpoint persistence (`cp:job:<jobId>`) has been deprecated in favor of
+ * the Local-First Encrypted Job Vault + HMAC Hash Chain (`NSMJOB1`).
+ * Keeping lightweight no-op/cleanup exports for backward compatibility so Redis AOF can be disabled.
  */
-export async function getJobCheckpointState(jobId) {
-  if (!jobId) return null;
-  return getCacheJson(`cp:job:${String(jobId)}`);
+export async function getJobCheckpointState(_jobId) {
+  return null;
 }
 
-/**
- * Persists an active job's authoritative checkpoint state in Redis (default TTL 7 days).
- * Key: `cp:job:<jobId>`
- */
-export async function saveJobCheckpointState(jobId, stateObj, ttlSeconds = 604800) {
-  if (!jobId || !stateObj) return false;
-  return setCacheJson(`cp:job:${String(jobId)}`, stateObj, ttlSeconds);
+export async function saveJobCheckpointState(_jobId, _stateObj, _ttlSeconds = 0) {
+  return false;
 }
 
-/**
- * Deletes an active job's checkpoint state after job completion or cancellation.
- */
 export async function deleteJobCheckpointState(jobId) {
   if (!jobId) return;
-  await deleteCacheKeys(`cp:job:${String(jobId)}`);
+  await deleteCacheKeys([`cp:job:${String(jobId)}`, `spd:job:${String(jobId)}`]);
+}
+
+/**
+ * Lightweight ephemeral live-speed monitor state (~150 bytes, 24h TTL, ZERO routePath).
+ * Safe to run with Redis AOF disabled (in-memory volatile cache).
+ * Key: `spd:job:<jobId>`
+ */
+export async function getLiveSpeedMonitorState(jobId) {
+  if (!jobId) return null;
+  return getCacheJson(`spd:job:${String(jobId)}`);
+}
+
+export async function saveLiveSpeedMonitorState(jobId, stateObj, ttlSeconds = 86400) {
+  if (!jobId || !stateObj) return false;
+  return setCacheJson(`spd:job:${String(jobId)}`, stateObj, ttlSeconds);
+}
+
+export async function deleteLiveSpeedMonitorState(jobId) {
+  if (!jobId) return;
+  await deleteCacheKeys(`spd:job:${String(jobId)}`);
 }
 
 /**
