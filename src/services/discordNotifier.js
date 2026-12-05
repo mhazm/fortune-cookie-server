@@ -605,7 +605,10 @@ export async function notifyJobCompleted(
     summaryLines.push(`• Kepuasan Penumpang: **${Math.round(passengerSatisfaction)}%** (${totalPassengers} pax)`);
   }
   if (isHardcore) {
-    summaryLines.push(`• Hardcore Mode: **✅ Lolos** (+${hardcorePoints} HP, ⭐ ${deliveryStars}/5)`);
+    const formattedStars = Number(deliveryStars || 0)
+      .toFixed(2)
+      .replace(/\.?0+$/, "");
+    summaryLines.push(`• Hardcore Mode: **✅ Lolos** (+${hardcorePoints} HP, ⭐ ${formattedStars}/5)`);
   }
   if (drivingScore?.score !== null && drivingScore?.score !== undefined) {
     summaryLines.push(`• Driving Score: **${drivingScore.score}** (Grade **${drivingScore.grade}**)`);

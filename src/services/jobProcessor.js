@@ -888,7 +888,8 @@ export function evaluateHardcore(
       ? 42.0
       : 38.0;
   const fuelStarsRaw = 5.0 - (lPer100km - idealFuel) / idealFuel;
-  const fuelStars = Math.min(5, Math.max(0, Math.round(fuelStarsRaw)));
+  const fuelStars =
+    Math.round(Math.min(5, Math.max(0, fuelStarsRaw)) * 100) / 100;
 
   let finesStars = 0;
   if (finesCount === 0) finesStars = 5;
@@ -897,9 +898,10 @@ export function evaluateHardcore(
   else if (finesCount === 3) finesStars = 2;
   else if (finesCount === 4) finesStars = 1;
 
-  let totalStars = Math.round(
-    (distStars + massStars + dmgStars + fuelStars + finesStars) / 5.0
-  );
+  let totalStars =
+    Math.round(
+      ((distStars + massStars + dmgStars + fuelStars + finesStars) / 5.0) * 100
+    ) / 100;
 
   // Tiered fatigue penalty (in-game rest overdue minutes):
   // <= 30m: 0 | 31-60m: 0 stars, -15% HP | 61-120m: -1 star, -30% HP | >120m: -2 stars, -50% HP
@@ -914,9 +916,13 @@ export function evaluateHardcore(
       ? 0.85
       : 1.0;
 
-  if (isLate) totalStars = Math.max(0, totalStars - 2);
-  if (restStarPenalty > 0) totalStars = Math.max(0, totalStars - restStarPenalty);
-  if (harshGForcePenalty) totalStars = Math.max(0, totalStars - 1);
+  if (isLate) totalStars = Math.max(0, Math.round((totalStars - 2) * 100) / 100);
+  if (restStarPenalty > 0) {
+    totalStars = Math.max(0, Math.round((totalStars - restStarPenalty) * 100) / 100);
+  }
+  if (harshGForcePenalty) {
+    totalStars = Math.max(0, Math.round((totalStars - 1) * 100) / 100);
+  }
   if (isEligible && totalStars <= 0) {
     isEligible = false;
     reasons.push("Final Hardcore Rating is 0 Stars");
