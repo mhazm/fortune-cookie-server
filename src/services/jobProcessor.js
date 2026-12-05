@@ -9,6 +9,8 @@ import { verifyOfflineJobChain } from "../utils/clientSecurity.js";
 import { uploadJobRouteToR2 } from "../utils/r2RouteStorage.js";
 import {
   isCoachJob,
+  isRoadTripJob,
+  resolveJobCategory,
   getCoachCargoKey,
   mapJobStops,
   calcTotalPassengers,
@@ -316,6 +318,39 @@ export function mergeFinesMonotonic(prevFines, incomingFines) {
 }
 
 /**
+ * Monotonically merges G-Force comfort telemetry so harsh maneuvers cannot be erased across restarts.
+ */
+function mergeComfortMonotonic(prevComfort, incComfort) {
+  if (!prevComfort && !incComfort) return null;
+  const p = prevComfort && typeof prevComfort === "object" ? prevComfort : {};
+  const n = incComfort && typeof incComfort === "object" ? incComfort : {};
+
+  const pScore = Number(p.comfortScore ?? p.score ?? 100);
+  const nScore = Number(n.comfortScore ?? n.score ?? 100);
+  const minScore = Math.max(
+    0,
+    Math.min(
+      100,
+      Math.min(
+        Number.isFinite(pScore) ? pScore : 100,
+        Number.isFinite(nScore) ? nScore : 100
+      )
+    )
+  );
+  const roundedScore = Math.round(minScore * 10) / 10;
+
+  return {
+    comfortScore: roundedScore,
+    score: roundedScore,
+    maxLateralG: Math.round(Math.max(Number(p.maxLateralG || 0), Number(n.maxLateralG || 0)) * 100) / 100,
+    maxBrakingG: Math.round(Math.max(Number(p.maxBrakingG || 0), Number(n.maxBrakingG || 0)) * 100) / 100,
+    harshBrakingCount: Math.max(Number(p.harshBrakingCount || 0), Number(n.harshBrakingCount || 0)),
+    sharpTurnCount: Math.max(Number(p.sharpTurnCount || 0), Number(n.sharpTurnCount || 0)),
+    hardAccelCount: Math.max(Number(p.hardAccelCount || 0), Number(n.hardAccelCount || 0)),
+  };
+}
+
+/**
  * Monotonically merges an incoming checkpoint payload into the previous authoritative checkpoint state.
  * Enforces one-way high-water marks (anti-cheat latch) for speed, damage, distance, fuel, fines,
  * hardcore disqualification, and passenger satisfaction floor.
@@ -325,9 +360,11 @@ export function mergeCheckpointMonotonic(prevState, incomingPayload, meta = {}) 
   const inc = incomingPayload && typeof incomingPayload === "object" ? incomingPayload : {};
   const nowIso = meta.nowIso || new Date().toISOString();
 
-  const jobCategory = String(
+  const rawCat = String(
     inc.jobCategory || prev.jobCategory || meta.jobCategory || "truck"
   ).toLowerCase();
+  const jobCategory =
+    rawCat === "coach" ? "coach" : rawCat === "car" ? "car" : "truck";
   const isCoach = jobCategory === "coach";
 
   const incomingStops =
@@ -373,7 +410,7 @@ export function mergeCheckpointMonotonic(prevState, incomingPayload, meta = {}) 
     jobId: String(meta.jobId || prev.jobId || inc.jobId || ""),
     driverId: String(meta.driverId || prev.driverId || ""),
     gameId: String(meta.gameId || prev.gameId || "1"),
-    jobCategory: isCoach ? "coach" : "truck",
+    jobCategory,
     currentStage: Math.max(
       Number(prev.currentStage ?? 0),
       Number(inc.currentStage ?? prev.currentStage ?? 0)
@@ -385,7 +422,7 @@ export function mergeCheckpointMonotonic(prevState, incomingPayload, meta = {}) 
       Number(inc.averageSpeedKmh ?? prev.averageSpeedKmh ?? 0)
     ),
     speedCompliance: mergeSpeedComplianceMonotonic(prev.speedCompliance, inc.speedCompliance),
-    comfort: inc.comfort || prev.comfort || null,
+    comfort: mergeComfortMonotonic(prev.comfort, inc.comfort),
     drivenDistanceKm: Math.max(
       0,
       Number(prev.drivenDistanceKm || 0),
@@ -444,10 +481,12 @@ export function evaluateServerLiveSpeedSample(
 ) {
   const prev = prevState && typeof prevState === "object" ? { ...prevState } : {};
   const spd = Math.max(0, Number(speedKmh || 0));
-  const isCoach = String(jobCategory || prev.jobCategory || "truck").toLowerCase() === "coach";
+  const rawCat = String(jobCategory || prev.jobCategory || "truck").toLowerCase();
+  const isCoach = rawCat === "coach";
+  const isCar = rawCat === "car";
   const isAts = String(gameId || prev.gameId || "1") === "2";
 
-  const raceLimit = isCoach ? 110 : isAts ? 130 : 100;
+  const raceLimit = isCar ? 140 : isCoach ? 110 : isAts ? 130 : 100;
   const invalidLimit = 180;
 
   const sc = mergeSpeedComplianceMonotonic(prev.speedCompliance, null) || {
@@ -521,11 +560,12 @@ function normalizeGameId(gameId) {
 }
 
 /**
- * Classifies trip speed into Real Miles, Race Miles, Invalid Stats (or Coaches equivalents).
+ * Classifies trip speed into Real Miles, Race Miles, Invalid Stats (including Coaches & ATS Road Trip).
  * Honors 20s Race Miles / 10s Invalid Stats cooldown flags from NismaraTracker when provided:
- * - Truck ETS2: Real <= 100 km/h, Race > 100 km/h (>20s), Invalid > 180 km/h (>10s)
- * - Truck ATS:  Real <= 130 km/h, Race > 130 km/h (>20s), Invalid > 180 km/h (>10s)
- * - Coaches:    Real <= 110 km/h, Race > 110 km/h (>20s), Invalid > 180 km/h (>10s)
+ * - Truck ETS2:     Real <= 100 km/h, Race > 100 km/h (>20s), Invalid > 180 km/h (>10s)
+ * - Truck ATS:      Real <= 130 km/h, Race > 130 km/h (>20s), Invalid > 180 km/h (>10s)
+ * - Coaches:        Real <= 110 km/h, Race > 110 km/h (>20s), Invalid > 180 km/h (>10s)
+ * - Road Trip ATS:  Real <= 140 km/h (87 mph), Race > 140 km/h (>20s), Invalid > 180 km/h (112 mph, >10s)
  */
 export function getSpeedCategory(
   maxSpeedKmh,
@@ -533,9 +573,19 @@ export function getSpeedCategory(
   jobCategory = "truck",
   speedCompliance = null
 ) {
-  const isCoach = String(jobCategory || "truck").toLowerCase() === "coach";
-  const realLabel = isCoach ? "Coaches Real Miles" : "Real Miles";
-  const raceLabel = isCoach ? "Coaches Race Miles" : "Race Miles";
+  const cat = String(jobCategory || "truck").toLowerCase();
+  const isCoach = cat === "coach";
+  const isCar = cat === "car";
+  const realLabel = isCar
+    ? "Road Trip Real Miles"
+    : isCoach
+    ? "Coaches Real Miles"
+    : "Real Miles";
+  const raceLabel = isCar
+    ? "Road Trip Race Miles"
+    : isCoach
+    ? "Coaches Race Miles"
+    : "Race Miles";
 
   if (speedCompliance && typeof speedCompliance === "object") {
     if (Boolean(speedCompliance.sustainedInvalidStats)) {
@@ -549,10 +599,11 @@ export function getSpeedCategory(
 
   const isAts =
     !isCoach &&
+    !isCar &&
     (String(gameId) === "2" ||
       String(gameId).toLowerCase() === "ats" ||
       String(gameId).toLowerCase() === "amtrucks");
-  const realLimit = isCoach ? 110.0 : isAts ? 130.0 : 100.0;
+  const realLimit = isCar ? 140.0 : isCoach ? 110.0 : isAts ? 130.0 : 100.0;
   const invalidLimit = 180.0;
 
   if (maxSpeedKmh > invalidLimit) {
@@ -571,9 +622,9 @@ function normalizeGameMode(serverMode) {
   return "sp";
 }
 
-function formatMarketType(rawMarket, isCoach = false) {
+function formatMarketType(rawMarket, isCoach = false, isCar = false) {
   if (!rawMarket || typeof rawMarket !== "string") {
-    return isCoach ? "Bus Company Job" : "Freight Market";
+    return isCoach ? "Bus Company Job" : isCar ? "Dispatch Job" : "Freight Market";
   }
   const low = rawMarket.toLowerCase();
   if (low === "bus_company_job" || low === "bus company job" || low === "company_job") {
@@ -585,8 +636,14 @@ function formatMarketType(rawMarket, isCoach = false) {
   if (low === "bus_quick_job" || low === "bus quick job") {
     return "Bus Quick Job";
   }
+  if (low === "dispatch_job" || low === "dispatch job") {
+    return "Dispatch Job";
+  }
+  if (low === "car_quick_job" || low === "car quick job") {
+    return "Car Quick Job";
+  }
   if (low === "quick_job" || low === "quick job") {
-    return isCoach ? "Bus Quick Job" : "Quick Job";
+    return isCoach ? "Bus Quick Job" : isCar ? "Car Quick Job" : "Quick Job";
   }
   if (low === "freight_market" || low === "freight market") return "Freight Market";
   if (low === "cargo_market" || low === "cargo market") return "Cargo Market";
@@ -666,7 +723,7 @@ function calcSpeedPenalty(statsType) {
  * Hardcore Mode Simulation Evaluator, Hardcore Points (HP) & 5-Star Delivery Rating
  * Supports both Freight Truck (9 cvars + mass) and ETS2 Coaches (8 cvars + satisfaction + punctuality).
  */
-function evaluateHardcore(
+export function evaluateHardcore(
   payload,
   driverJob,
   km,
@@ -682,8 +739,15 @@ function evaluateHardcore(
   options = {}
 ) {
   const isCoach = Boolean(options.isCoach);
+  const isCar = Boolean(options.isCar);
+  const noTrailerMode = isCoach || isCar;
   const passengerSatisfaction = Number(options.passengerSatisfaction ?? 100);
   const punctualityRate = Number(options.punctualityRate ?? 100);
+  const comfortScore = Math.max(0, Math.min(100, Number(options.comfortScore ?? 100)));
+  const coachServiceScore = isCoach
+    ? Math.round((0.7 * passengerSatisfaction + 0.3 * comfortScore) * 10) / 10
+    : null;
+  const harshGForcePenalty = isCoach && comfortScore < 50;
   const isLate = Boolean(payload.isLate);
   const autoParkUsed = Boolean(payload.autoParkUsed);
   const warpDetected = Boolean(payload.warpDetected);
@@ -692,7 +756,7 @@ function evaluateHardcore(
   const speedingSec = Number(payload.speedingSeconds || 0);
   const hcSettings = payload.hardcoreSettings || {};
 
-  // Check mandatory profile settings at finish (8 for Coach, 9 for Truck)
+  // Check mandatory profile settings at finish (8 for Coach/Road Trip, 9 for Truck)
   const settingsValidAtFinish = Boolean(
     hcSettings.trafficOk &&
       hcSettings.fatigueOk &&
@@ -700,7 +764,7 @@ function evaluateHardcore(
       hcSettings.parkingOk &&
       hcSettings.roadEventsOk &&
       hcSettings.rainProbOk &&
-      (isCoach || hcSettings.advancedCouplingOk) &&
+      (noTrailerMode || hcSettings.advancedCouplingOk) &&
       hcSettings.fuelSimOk &&
       hcSettings.airBrakeOk
   );
@@ -728,26 +792,33 @@ function evaluateHardcore(
   if (hasForbiddenMods) reasons.push("Forbidden Mod Detected");
   if (!settingsValidAtFinish) {
     reasons.push(
-      isCoach
+      noTrailerMode
         ? "Game Profile Settings Incomplete at Finish (8 Required)"
         : "Game Profile Settings Incomplete at Finish (9 Required)"
     );
   }
-  if (!isCoach && autoParkUsed) reasons.push("Auto Park / Auto Load Used");
+  if (!noTrailerMode && autoParkUsed) reasons.push("Auto Park / Auto Load Used");
   if (warpDetected) reasons.push("Warping / Speedhack Detected");
   if (km < 250) reasons.push("Distance < 250 km");
-  if (!isCoach && massTons <= 0) reasons.push("Cargo Mass is 0");
+  if (!noTrailerMode && massTons <= 0) reasons.push("Cargo Mass is 0");
   if (isCoach && passengerSatisfaction < 60) {
     reasons.push(`Passenger Satisfaction < 60% (${passengerSatisfaction.toFixed(1)}%)`);
   }
   if (fuelUsedL <= 0) reasons.push("Fuel Used is 0");
-  const expectedRealLabel = isCoach ? "Coaches Real Miles" : "Real Miles";
+  const expectedRealLabel = isCar
+    ? "Road Trip Real Miles"
+    : isCoach
+    ? "Coaches Real Miles"
+    : "Real Miles";
   if (statsType !== expectedRealLabel) {
     const isAts =
       !isCoach &&
+      !isCar &&
       (String(driverJob?.gameId || payload.gameId) === "2" ||
         String(driverJob?.game || "").includes("American"));
-    const speedLimitStr = isCoach
+    const speedLimitStr = isCar
+      ? "87 mph / 140 km/h (20s grace)"
+      : isCoach
       ? "110 km/h (20s grace)"
       : isAts
       ? "80 mph / 130 km/h (20s grace)"
@@ -756,7 +827,7 @@ function evaluateHardcore(
   }
   if (isRepetitiveRoute) reasons.push("Repetitive Route within 24h");
 
-  const isEligible = reasons.length === 0;
+  let isEligible = reasons.length === 0;
 
   let distStars = 0;
   if (km >= 1250) distStars = 5;
@@ -767,11 +838,17 @@ function evaluateHardcore(
 
   let massStars = 0;
   if (isCoach) {
-    if (passengerSatisfaction >= 95) massStars = 5;
-    else if (passengerSatisfaction >= 88) massStars = 4;
-    else if (passengerSatisfaction >= 78) massStars = 3;
-    else if (passengerSatisfaction >= 65) massStars = 2;
-    else if (passengerSatisfaction >= 50) massStars = 1;
+    if (coachServiceScore >= 95) massStars = 5;
+    else if (coachServiceScore >= 88) massStars = 4;
+    else if (coachServiceScore >= 78) massStars = 3;
+    else if (coachServiceScore >= 65) massStars = 2;
+    else if (coachServiceScore >= 50) massStars = 1;
+  } else if (isCar) {
+    if (comfortScore >= 95) massStars = 5;
+    else if (comfortScore >= 85) massStars = 4;
+    else if (comfortScore >= 75) massStars = 3;
+    else if (comfortScore >= 60) massStars = 2;
+    else if (comfortScore >= 45) massStars = 1;
   } else {
     if (massTons >= 30) massStars = 5;
     else if (massTons >= 25) massStars = 4;
@@ -791,6 +868,8 @@ function evaluateHardcore(
 
   const maxDmgPct = isCoach
     ? vehicleDmg
+    : isCar
+    ? Math.max(vehicleDmg, cargoDmg)
     : Math.max(vehicleDmg, trailerDmg, cargoDmg);
   let dmgStars = 0;
   if (maxDmgPct === 0) dmgStars = 5;
@@ -799,9 +878,11 @@ function evaluateHardcore(
   else if (maxDmgPct <= 30) dmgStars = 2;
   else if (maxDmgPct <= 40) dmgStars = 1;
 
-  const lPer100km = km > 0 ? (fuelUsedL / km) * 100 : 38;
+  const lPer100km = km > 0 ? (fuelUsedL / km) * 100 : isCar ? 12 : 38;
   const idealFuel =
-    isCoach
+    isCar
+      ? 12.0
+      : isCoach
       ? 32.0
       : payload.gameId === "2" || payload.gameId === "ats"
       ? 42.0
@@ -820,8 +901,26 @@ function evaluateHardcore(
     (distStars + massStars + dmgStars + fuelStars + finesStars) / 5.0
   );
 
+  // Tiered fatigue penalty (in-game rest overdue minutes):
+  // <= 30m: 0 | 31-60m: 0 stars, -15% HP | 61-120m: -1 star, -30% HP | >120m: -2 stars, -50% HP
+  const restStarPenalty =
+    restOverdueMin > 120 ? 2 : restOverdueMin > 60 ? 1 : 0;
+  const restHpMult =
+    restOverdueMin > 120
+      ? 0.5
+      : restOverdueMin > 60
+      ? 0.7
+      : restOverdueMin > 30
+      ? 0.85
+      : 1.0;
+
   if (isLate) totalStars = Math.max(0, totalStars - 2);
-  if (restOverdueMin > 30) totalStars = Math.max(0, totalStars - 2);
+  if (restStarPenalty > 0) totalStars = Math.max(0, totalStars - restStarPenalty);
+  if (harshGForcePenalty) totalStars = Math.max(0, totalStars - 1);
+  if (isEligible && totalStars <= 0) {
+    isEligible = false;
+    reasons.push("Final Hardcore Rating is 0 Stars");
+  }
   if (statsType !== expectedRealLabel || !isEligible) {
     totalStars = 0;
   }
@@ -830,7 +929,9 @@ function evaluateHardcore(
   if (isEligible) {
     const distanceBonus = 0.4 * km;
     const secondaryBonus = isCoach
-      ? 0.5 * passengerSatisfaction + 0.25 * punctualityRate
+      ? 0.35 * passengerSatisfaction + 0.25 * punctualityRate + 0.15 * comfortScore
+      : isCar
+      ? 0.15 * comfortScore
       : 0.35 * massTons;
     const fuelCost = 0.4 * lPer100km;
     const damageCost = 1.0 * maxDmgPct;
@@ -839,7 +940,7 @@ function evaluateHardcore(
     let baseBonus = distanceBonus + secondaryBonus;
 
     if (isLate) baseBonus *= 0.5;
-    if (restOverdueMin > 30) baseBonus *= 0.5;
+    if (restHpMult < 1.0) baseBonus *= restHpMult;
     const allowedSpeedingSec = 0.1 * durationSec;
     if (speedingSec > allowedSpeedingSec) {
       const excessMinutes = Math.ceil((speedingSec - allowedSpeedingSec) / 60);
@@ -858,6 +959,7 @@ function evaluateHardcore(
       distanceStars: distStars,
       massStars: massStars,
       satisfactionStars: isCoach ? massStars : undefined,
+      comfortStars: isCar ? massStars : undefined,
       punctualityStars: isCoach ? punctualityStars : undefined,
       damageStars: dmgStars,
       fuelStars: fuelStars,
@@ -870,7 +972,15 @@ function evaluateHardcore(
       restOverdueMinutes: restOverdueMin,
       isLate,
       maxDamagePct: maxDmgPct,
-      ...(isCoach ? { passengerSatisfaction, punctualityRate } : {}),
+      comfortScore: Math.round(comfortScore * 10) / 10,
+      ...(isCoach
+        ? {
+            passengerSatisfaction,
+            punctualityRate,
+            coachServiceScore,
+            harshGForcePenalty,
+          }
+        : {}),
     },
   };
 }
@@ -945,13 +1055,14 @@ export async function processJobStart(db, user, payload) {
   const gameName = mapGameName(gameId);
   const gameMode = normalizeGameMode(payload.gameMode);
 
-  const isCoach = isCoachJob({
+  const jobCategory = resolveJobCategory({
     jobCategory: payload.jobCategory,
     marketType: payload.marketType,
     cargoId: payload.cargoId,
   });
-  const jobCategory = isCoach ? "coach" : "truck";
-  const marketType = formatMarketType(payload.marketType, isCoach);
+  const isCoach = jobCategory === "coach";
+  const isCar = jobCategory === "car";
+  const marketType = formatMarketType(payload.marketType, isCoach, isCar);
 
   const stops = isCoach ? mapJobStops(payload.stops) : [];
   const totalPassengers = isCoach
@@ -1283,7 +1394,7 @@ export async function processJobStart(db, user, payload) {
       hcSettings.parkingOk &&
       hcSettings.roadEventsOk &&
       hcSettings.rainProbOk &&
-      (isCoach || hcSettings.advancedCouplingOk) &&
+      (isCoach || isCar || hcSettings.advancedCouplingOk) &&
       hcSettings.fuelSimOk &&
       hcSettings.airBrakeOk
   );
@@ -1292,7 +1403,7 @@ export async function processJobStart(db, user, payload) {
   if (hasForbiddenMods) startDisqualifyReasons.push("Forbidden Mod Detected at Job Start");
   if (!settingsValidAtStart) {
     startDisqualifyReasons.push(
-      isCoach
+      isCoach || isCar
         ? "Game Profile Settings Incomplete at Job Start (8 Required)"
         : "Game Profile Settings Incomplete at Job Start (9 Required)"
     );
@@ -1562,11 +1673,14 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
     payload.gameMode || driverJob.gameMode || "sp"
   );
   const isMultiplayer = gameMode === "truckersmp" || gameMode === "haulmp";
-  const isCoachPrelim = isCoachJob({
+  const jobCategoryPrelim = resolveJobCategory({
     jobCategory: payload.jobCategory || driverJob.jobCategory,
-    marketType: driverJob.marketType,
+    marketType: payload.marketType || driverJob.marketType,
     cargoId: driverJob.cargoId,
+    statsType: driverJob.statsType,
   });
+  const isCoachPrelim = jobCategoryPrelim === "coach";
+  const isCarPrelim = jobCategoryPrelim === "car";
 
   // Merge lightweight ephemeral Redis live-speed monitor (if available) + MongoDB checkpoint
   const liveSpdState = await getLiveSpeedMonitorState(jobId);
@@ -1585,7 +1699,7 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
       jobId,
       driverId: discordId,
       gameId,
-      jobCategory: isCoachPrelim ? "coach" : "truck",
+      jobCategory: isCoachPrelim ? "coach" : isCarPrelim ? "car" : "truck",
       stops: driverJob.stops || [],
       hardcoreDisqualified: driverJob.hardcoreDisqualified,
       hardcoreDisqualifyReason: driverJob.hardcoreDisqualifyReason,
@@ -1665,7 +1779,8 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
 
   const cost = { rent: 0, rentShare: 0, service: 0, fuel: 0, fines: 0, total: 0 };
   const isCoach = isCoachPrelim;
-  const jobCategory = isCoach ? "coach" : "truck";
+  const isCar = isCarPrelim;
+  const jobCategory = isCoach ? "coach" : isCar ? "car" : "truck";
 
   const rawStops = Array.isArray(payload.stops) && payload.stops.length > 0
     ? payload.stops
@@ -1692,7 +1807,8 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
       )
     : null;
   const punctuality = isCoach ? computePunctuality(stops) : null;
-  const comfort = payload.comfort || authCp.comfort || null;
+  const comfort = mergeComfortMonotonic(authCp.comfort, payload.comfort);
+  const comfortScore = comfort ? Number(comfort.comfortScore ?? comfort.score ?? 100) : 100;
   const speedCompliance = cleanPublicSpeedCompliance(
     mergeSpeedComplianceMonotonic(authCp.speedCompliance, payload.speedCompliance)
   );
@@ -1952,9 +2068,9 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
   );
   const isRepetitiveRoute = Boolean(recentJobSameRoute);
 
-  const massTons = isCoach ? 0 : Number(driverJob.cargoMass || payload.cargoMassTons || 0);
+  const massTons = isCoach || isCar ? 0 : Number(driverJob.cargoMass || payload.cargoMassTons || 0);
   const finesCount = finesEvents.length;
-  const effTrailerDmg = isCoach ? 0 : trailerDmg;
+  const effTrailerDmg = isCoach || isCar ? 0 : trailerDmg;
   const effCargoDmg = isCoach ? 0 : cargoDmg;
   const hcEval = evaluateHardcore(
     payload,
@@ -1971,8 +2087,10 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
     isRepetitiveRoute,
     {
       isCoach,
+      isCar,
       passengerSatisfaction: passengerSatisfaction ?? 100,
       punctualityRate: punctuality?.punctualityRate ?? 100,
+      comfortScore,
     }
   );
 
@@ -2075,6 +2193,7 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
       gameId,
       gameMode,
       isCoach,
+      jobCategory,
       statsType,
       drivingScore: user.drivingScore || null,
     });
@@ -2348,6 +2467,7 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
   const speedingFlag =
     statsType === "Race Miles" ||
     statsType === "Coaches Race Miles" ||
+    statsType === "Road Trip Race Miles" ||
     statsType === "Invalid Stats" ||
     Number(payload.speedingSeconds || 0) > 0;
 
@@ -2425,6 +2545,10 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
         deliveryRating: hcEval.deliveryRating,
         hardcoreDisqualifyReason: hcEval.disqualifyReason,
         hardcoreStats: hcEval.hardcoreStats,
+        ...(payload.hardcoreSettings && typeof payload.hardcoreSettings === "object"
+          ? { hardcoreSettingsAtFinish: payload.hardcoreSettings }
+          : {}),
+        hasForbiddenModsAtFinish: Boolean(payload.hasForbiddenMods),
         routePathUrl: routeUpload.uploaded ? routeUpload.routePathUrl : null,
         routePointsCount: routeUpload.pointsCount || 0,
         damage: {
@@ -2944,13 +3068,14 @@ export async function processOfflineJobSync(db, user, payload, token) {
   const gameId = normalizeGameId(payload.gameId);
   const gameName = mapGameName(gameId);
   const gameMode = normalizeGameMode(payload.gameMode);
-  const isCoach = isCoachJob({
+  const jobCategory = resolveJobCategory({
     jobCategory: payload.jobCategory,
     marketType: payload.marketType,
     cargoId: payload.cargoId,
   });
-  const jobCategory = isCoach ? "coach" : "truck";
-  const marketType = formatMarketType(payload.marketType, isCoach);
+  const isCoach = jobCategory === "coach";
+  const isCar = jobCategory === "car";
+  const marketType = formatMarketType(payload.marketType, isCoach, isCar);
   const stops = isCoach ? mapJobStops(payload.stops) : [];
   const totalPassengers = isCoach
     ? calcTotalPassengers(stops) || Math.round(Number(payload.totalPassengers || 0))
@@ -3138,7 +3263,7 @@ export async function processOfflineJobSync(db, user, payload, token) {
         hcSettings.parkingOk &&
         hcSettings.roadEventsOk &&
         hcSettings.rainProbOk &&
-        (isCoach || hcSettings.advancedCouplingOk) &&
+        (isCoach || isCar || hcSettings.advancedCouplingOk) &&
         hcSettings.fuelSimOk &&
         hcSettings.airBrakeOk
     );
@@ -3146,7 +3271,7 @@ export async function processOfflineJobSync(db, user, payload, token) {
     if (hasForbiddenMods) startDisqualifyReasons.push("Forbidden Mod Detected at Job Start");
     if (!settingsValidAtStart) {
       startDisqualifyReasons.push(
-        isCoach
+        isCoach || isCar
           ? "Game Profile Settings Incomplete at Job Start (8 Required)"
           : "Game Profile Settings Incomplete at Job Start (9 Required)"
       );

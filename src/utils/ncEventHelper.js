@@ -38,21 +38,29 @@ export function matchesEventGameMode(eventType, rawGameMode) {
   return evType === gm;
 }
 
-export function matchesEventCategory(eventCategory, isCoach) {
+export function matchesEventCategory(eventCategory, jobCategoryOrIsCoach) {
   const cat = String(eventCategory || "all").toLowerCase();
   if (cat === "all") return true;
-  if (cat === "coach") return Boolean(isCoach);
-  if (cat === "truck") return !isCoach;
+  const resolved =
+    typeof jobCategoryOrIsCoach === "string"
+      ? jobCategoryOrIsCoach.toLowerCase()
+      : jobCategoryOrIsCoach
+      ? "coach"
+      : "truck";
+  if (cat === "coach") return resolved === "coach";
+  if (cat === "car" || cat === "road_trip") return resolved === "car";
+  if (cat === "truck") return resolved === "truck";
   return true;
 }
 
 export function evaluateNcEventForJob(
   events,
-  { gameId, gameMode, isCoach, statsType, drivingScore }
+  { gameId, gameMode, isCoach, jobCategory, statsType, drivingScore }
 ) {
   if (!Array.isArray(events) || events.length === 0) return null;
 
   const isRealMiles = isRealMilesStatsType(statsType);
+  const resolvedCategory = jobCategory || (isCoach ? "coach" : "truck");
   const isRankedActive = drivingScore?.status === "active";
   const driverGrade = isRankedActive
     ? String(drivingScore?.grade || "").toUpperCase()
@@ -69,7 +77,7 @@ export function evaluateNcEventForJob(
     if (!matchesEventGameMode(ev.type, gameMode)) {
       continue;
     }
-    if (!matchesEventCategory(ev.jobCategory, isCoach)) {
+    if (!matchesEventCategory(ev.jobCategory, resolvedCategory)) {
       continue;
     }
 

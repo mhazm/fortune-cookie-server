@@ -107,7 +107,9 @@ router.post("/telemetry/live", authTracker, async (req, res) => {
     const z = Number(body.z || 0);
     const speed = Number(body.speed || 0);
     const isPaused = Boolean(body.isPaused);
-    const jobCategory = String(body.jobCategory || "truck").toLowerCase() === "coach" ? "coach" : "truck";
+    const rawCat = String(body.jobCategory || "truck").toLowerCase();
+    const jobCategory =
+      rawCat === "coach" ? "coach" : rawCat === "car" ? "car" : "truck";
     const jobId = body.jobId ? String(body.jobId).trim() : "";
     const serverType = String(body.serverType || "Singleplayer").trim() || "Singleplayer";
     const serverName = body.serverName ? String(body.serverName).trim() : null;
@@ -117,7 +119,8 @@ router.post("/telemetry/live", authTracker, async (req, res) => {
     const plannedDistanceKm = Number(body.plannedDistanceKm || 0);
     const remainingDistanceKm = Number(body.remainingDistanceKm || 0);
 
-    const loc = resolveLocationLabel(gameId, x, z, { sourceCity, destinationCity });
+    const mapId = sanitizeMapId(body.mapId, gameId);
+    const loc = resolveLocationLabel(gameId, x, z, { sourceCity, destinationCity, mapId });
 
     const jobSummary =
       jobId || (sourceCity && destinationCity)
@@ -132,8 +135,6 @@ router.post("/telemetry/live", authTracker, async (req, res) => {
           }
         : null;
 
-    const mapId = sanitizeMapId(body.mapId, gameId);
-
     const telemetryPacket = {
       discordId,
       truckyId: user.truckyId ? String(user.truckyId) : null,
@@ -146,7 +147,13 @@ router.post("/telemetry/live", authTracker, async (req, res) => {
       mapId,
       fleetNumber: body.fleetNumber || null,
       jobCategory,
-      vehicleType: body.vehicleType || (jobCategory === "coach" ? "bus" : "truck"),
+      vehicleType:
+        body.vehicleType ||
+        (jobCategory === "coach"
+          ? "bus"
+          : jobCategory === "car"
+          ? "car"
+          : "truck"),
       passengerSatisfaction:
         body.passengerSatisfaction !== undefined ? Number(body.passengerSatisfaction) : null,
       x,

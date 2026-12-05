@@ -5,6 +5,39 @@
 
 export const COACH_MARKETS = ["bus_company_job", "bus_tourist_job", "bus_quick_job"];
 export const COACH_CARGO_IDS = ["Passengers", "bus_company_job", "bus_tourist_job"];
+export const ROAD_TRIP_MARKETS = ["dispatch_job", "dispatch job", "car_quick_job", "car quick job"];
+
+/**
+ * Determines whether a job payload or JobHistory DB document is an ATS Road Trip (car_job).
+ * @param {Object} job
+ * @returns {boolean}
+ */
+export function isRoadTripJob(job) {
+  if (!job) return false;
+  const cat = String(job.jobCategory || job.job_category || "").toLowerCase();
+  if (cat === "car" || cat === "road_trip" || cat === "roadtrip") return true;
+
+  const market = String(job.market || job.marketType || "").toLowerCase();
+  const statsType = String(job.stats_type || job.statsType || "").toLowerCase();
+
+  return (
+    ROAD_TRIP_MARKETS.includes(market) ||
+    market.startsWith("car_") ||
+    statsType.startsWith("road trip") ||
+    statsType.startsWith("road_trip")
+  );
+}
+
+/**
+ * Resolves the canonical job category: `"coach" | "car" | "truck"`.
+ * @param {Object} job
+ * @returns {"coach" | "car" | "truck"}
+ */
+export function resolveJobCategory(job) {
+  if (isCoachJob(job)) return "coach";
+  if (isRoadTripJob(job)) return "car";
+  return "truck";
+}
 
 /**
  * Determines whether a job payload or JobHistory DB document is a Coach/Bus job.

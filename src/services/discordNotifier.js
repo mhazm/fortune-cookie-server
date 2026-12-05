@@ -259,6 +259,8 @@ export async function notifyJobStarted(
   if (!discordId) return;
 
   const isCoach = jobCategory === "coach";
+  const isCar = jobCategory === "car";
+  const vehicleEmoji = isCoach ? "🚌" : isCar ? "🚗" : "🚛";
   const driverName = user?.name || "Driver";
   const startedDate = startedAt ? new Date(startedAt) : new Date();
   const startedUnix = Math.floor(startedDate.getTime() / 1000);
@@ -278,7 +280,7 @@ export async function notifyJobStarted(
   // 2. Special Contract Started embed to contractChannel
   if (isSpecialContract && settings?.contractChannel) {
     const specialEmbed = {
-      title: `${isCoach ? "🚌" : "🚛"} Special Contract Started! - Job #${jobId}`,
+      title: `${vehicleEmoji} Special Contract Started! - Job #${jobId}`,
       url: `${WEB_URL}/jobs/${jobId}`,
       color: isCoach ? COLOR_EMERALD : COLOR_YELLOW,
       author: {
@@ -287,7 +289,7 @@ export async function notifyJobStarted(
       },
       ...(user?.image ? { thumbnail: { url: user.image } } : {}),
       fields: [
-        { name: isCoach ? "🚌 Driver" : "🚛 Driver", value: `<@${discordId}>`, inline: true },
+        { name: `${vehicleEmoji} Driver`, value: `<@${discordId}>`, inline: true },
         ...(isCoach
           ? [
               { name: "🎫 Layanan Bus", value: safeFieldValue(marketType || "Coach Job"), inline: true },
@@ -499,6 +501,8 @@ export async function notifyJobCompleted(
   if (!discordId) return;
 
   const isCoach = jobCategory === "coach";
+  const isCar = jobCategory === "car";
+  const vehicleEmoji = isCoach ? "🚌" : isCar ? "🚗" : "🚛";
   const driverName = user?.name || "Driver";
   const completedDate = completedAt ? new Date(completedAt) : new Date();
   const completedUnix = Math.floor(completedDate.getTime() / 1000);
