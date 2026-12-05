@@ -157,6 +157,110 @@ export async function sendChannelMessage(channelId, { content, embeds = [], atta
   return true;
 }
 
+/**
+ * Checks whether a Discord user is actively boosting the Nismara guild via Discord REST API,
+ * cached in Redis for 5 minutes. Falls back to `fallbackIsBooster` (from MongoDB `users.isBooster`)
+ * if no bot token is configured or Discord API is temporarily unavailable.
+ */
+export async function checkIsDiscordBooster(discordId, fallbackIsBooster = false) {
+  const id = String(discordId || "").trim();
+  if (!id) return Boolean(fallbackIsBooster);
+
+  const cacheKey = `cache:discord_booster:${id}`;
+  const cached = await getCacheJson(cacheKey);
+  if (cached && typeof cached.isBooster === "boolean") {
+    return cached.isBooster;
+  }
+
+  const token = getBotToken();
+  if (!token) {
+    return Boolean(fallbackIsBooster);
+  }
+
+  try {
+    const res = await fetch(`${DISCORD_API_BASE}/guilds/${NISMARA_GUILD_ID}/members/${id}`, {
+      headers: { Authorization: `Bot ${token}` },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (res.ok) {
+      const member = await res.json();
+      const isBooster = Boolean(member?.premium_since);
+      setCacheJson(cacheKey, { isBooster }, 300).catch(() => {});
+      return isBooster;
+    }
+  } catch {
+    // Non-fatal fallback to DB flag
+  }
+
+  return Boolean(fallbackIsBooster);
+}
+
+/**
+ * Sends a dedicated Fuel Consumption DM report (Garage deduction + remaining tank + Market purchase).
+ */
+export async function notifyFuelConsumption(
+  discordId,
+  {
+    sourceCity = "Unknown",
+    destinationCity = "Unknown",
+    fuelUsedL = 0,
+    fuelFromGarage = 0,
+    remainingGarageFuel = 0,
+    fuelBoughtFromMarket = 0,
+    marketFuelPricePerL = 0,
+    fuelCost = 0,
+  } = {}
+) {
+  if (process.env.DISABLE_DISCORD_NOTIFY === "1") return false;
+  const id = String(discordId || "").trim();
+  const totalFuel = Math.round(Number(fuelUsedL || 0));
+  if (!id || totalFuel <= 0) return false;
+
+  const fields = [
+    {
+      name: "Total Konsumsi",
+      value: `${totalFuel} L`,
+      inline: true,
+    },
+  ];
+
+  const usedGarage = Math.round(Number(fuelFromGarage || 0));
+  const boughtMarket = Math.round(Number(fuelBoughtFromMarket || 0));
+
+  if (usedGarage > 0) {
+    fields.push({
+      name: "✅ Diambil dari Garasi",
+      value: `${usedGarage} L\n*(Sisa stok tangki Anda: **${Math.max(0, Math.round(remainingGarageFuel))} L**)*`,
+      inline: false,
+    });
+  }
+
+  if (boughtMarket > 0) {
+    let marketDesc =
+      `Membeli sisa bahan bakar: **${boughtMarket} L**\n` +
+      `Harga Market: **${Number(marketFuelPricePerL || 0).toFixed(2)} N¢/L**\n` +
+      `Total Biaya: **${formatNumId(fuelCost)} N¢**`;
+    if (usedGarage > 0) {
+      marketDesc = `⚠️ *Stok garasi tidak mencukupi!*\n` + marketDesc;
+    }
+    fields.push({
+      name: "💵 Pembelian dari Market",
+      value: marketDesc,
+      inline: false,
+    });
+  }
+
+  const fuelEmbed = {
+    title: "⛽ Laporan Konsumsi Bahan Bakar",
+    description: `Job: **${safeFieldValue(sourceCity)} ➔ ${safeFieldValue(destinationCity)}**`,
+    color: COLOR_YELLOW,
+    fields,
+    timestamp: new Date().toISOString(),
+  };
+
+  return sendUserDM(id, { embeds: [fuelEmbed] }).catch(() => false);
+}
+
 export async function sendUserDM(discordId, payload) {
   if (process.env.DISABLE_DISCORD_NOTIFY === "1") return false;
 
@@ -436,6 +540,15 @@ export async function notifyJobStarted(
   };
 
   await sendUserDM(discordId, { embeds: [embedUser], attachment }).catch(() => {});
+
+  // 2b. FUEL CONSUMPTION DM (Garage deduction + remaining tank + Market purchase)
+  if (fuelReport && Number(fuelReport.fuelUsedL || 0) > 0) {
+    await notifyFuelConsumption(discordId, {
+      sourceCity,
+      destinationCity,
+      ...fuelReport,
+    }).catch(() => {});
+  }
 }
 
 /**
@@ -493,6 +606,9 @@ export async function notifyJobCompleted(
     drivingScore = null,
     totalPointsBefore = 0,
     currentPenaltyPoints = 0,
+    fuelReport = null,
+    eventBoostMeta = null,
+    seasonPass = null,
     completedAt,
   }
 ) {
@@ -515,7 +631,15 @@ export async function notifyJobCompleted(
     if (reward.base > 0) ncField.push({ name: "🪙 Base NC Earned", value: `+${reward.base} N¢`, inline: true });
     if (reward.special > 0) ncField.push({ name: "⭐ Special Contract NC Earned", value: `+${reward.special} N¢`, inline: true });
     if (reward.hardcore > 0) ncField.push({ name: "🔥 Hardcore Bonus Earned", value: `+${reward.hardcore} N¢`, inline: true });
-    if (reward.event > 0) ncField.push({ name: "🎉 Event NC Boost Earned", value: `+${reward.event} N¢`, inline: true });
+    if (reward.event > 0) {
+      let eventLogVal = `+${reward.event} N¢`;
+      if (eventBoostMeta?.appliedGrade && eventBoostMeta.extraMultiplier > 0) {
+        eventLogVal += ` (+${Math.round(eventBoostMeta.baseMultiplier * 100)}% Base + ${Math.round(eventBoostMeta.extraMultiplier * 100)}% Grade ${eventBoostMeta.appliedGrade})`;
+      } else if (eventBoostMeta?.forfeitedByRaceMiles) {
+        eventLogVal += ` (+${Math.round(eventBoostMeta.baseMultiplier * 100)}% Base • Grade ${eventBoostMeta.forfeitedGrade} hangus: Race Miles)`;
+      }
+      ncField.push({ name: "🎉 Event NC Boost Earned", value: eventLogVal, inline: true });
+    }
     if (reward.userBoost > 0) ncField.push({ name: "🚀 Personal NC Boost", value: `+${reward.userBoost} N¢`, inline: true });
     if (reward.booster > 0) ncField.push({ name: "💎 Server Booster Bonus Earned", value: `+${reward.booster} N¢`, inline: true });
     if (reward.nismaraplus > 0) ncField.push({ name: "💜 Nismara Plus Bonus Earned", value: `+${reward.nismaraplus} N¢`, inline: true });
@@ -559,7 +683,17 @@ export async function notifyJobCompleted(
   if (reward.base > 0) rewardLines.push(`• Base NC: \`+${formatNumId(reward.base)} N¢\``);
   if (reward.special > 0) rewardLines.push(`• Special Contract: \`+${formatNumId(reward.special)} N¢\``);
   if (reward.hardcore > 0) rewardLines.push(`• Hardcore Bonus: \`+${formatNumId(reward.hardcore)} N¢\``);
-  if (reward.event > 0) rewardLines.push(`• Event Boost: \`+${formatNumId(reward.event)} N¢\``);
+  if (reward.event > 0) {
+    let eventSuffix = "";
+    if (eventBoostMeta?.appliedGrade && eventBoostMeta.extraMultiplier > 0) {
+      const basePct = Math.round(eventBoostMeta.baseMultiplier * 100);
+      const extraPct = Math.round(eventBoostMeta.extraMultiplier * 100);
+      eventSuffix = ` (+${basePct}% + ${extraPct}% Grade ${eventBoostMeta.appliedGrade})`;
+    } else if (eventBoostMeta?.forfeitedByRaceMiles) {
+      eventSuffix = ` (Extra Grade ${eventBoostMeta.forfeitedGrade} tidak aktif: Race Miles)`;
+    }
+    rewardLines.push(`• Event Boost${eventSuffix}: \`+${formatNumId(reward.event)} N¢\``);
+  }
   if (reward.userBoost > 0) {
     const multStr = userBoostMultiplier ? ` (x${userBoostMultiplier})` : "";
     rewardLines.push(`• Personal NC Boost${multStr}: \`+${formatNumId(reward.userBoost)} N¢\``);
@@ -614,6 +748,23 @@ export async function notifyJobCompleted(
     summaryLines.push(`• Driving Score: **${drivingScore.score}** (Grade **${drivingScore.grade}**)`);
   }
   fields.push({ name: "📊 Ringkasan Performa", value: safeFieldValue(summaryLines.join("\n")), inline: false });
+
+  // Season Pass (Nismara Pass) progress
+  if (seasonPass && Number(seasonPass.xpAdded || 0) > 0) {
+    fields.push({
+      name: "🏆 Nismara Pass",
+      value: safeFieldValue(
+        `+**${formatNumId(seasonPass.xpAdded)} XP** ${seasonPass.isFinalRush ? "*(2x Rush)*" : ""} → **Level ${seasonPass.currentLevel}**`
+      ),
+      inline: false,
+    });
+  } else if (seasonPass?.capped) {
+    fields.push({
+      name: "🏆 Nismara Pass",
+      value: safeFieldValue(`⚠️ *Batas kuota mingguan tercapai* (Level **${seasonPass.currentLevel}**)`),
+      inline: false,
+    });
+  }
 
   // Penalty Breakdown
   if (penalty?.total > 0) {
@@ -727,6 +878,15 @@ export async function notifyJobCompleted(
   };
 
   await sendUserDM(discordId, { embeds: [embedUser], attachment }).catch(() => {});
+
+  // 2b. FUEL CONSUMPTION DM (Garage deduction + remaining tank + Market purchase)
+  if (fuelReport && Number(fuelReport.fuelUsedL || 0) > 0) {
+    await notifyFuelConsumption(discordId, {
+      sourceCity,
+      destinationCity,
+      ...fuelReport,
+    }).catch(() => {});
+  }
 
   // 3. SPECIAL CONTRACT COMPLETED EMBED TO CONTRACT CHANNEL
   if (isSpecialContract && settings?.contractChannel) {

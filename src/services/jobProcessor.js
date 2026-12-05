@@ -4,6 +4,8 @@ import {
   deleteJobCheckpointState,
   getLiveSpeedMonitorState,
   deleteLiveSpeedMonitorState,
+  deleteCacheKeys,
+  invalidateDriverMeCache,
 } from "../config/redis.js";
 import { verifyOfflineJobChain } from "../utils/clientSecurity.js";
 import { uploadJobRouteToR2 } from "../utils/r2RouteStorage.js";
@@ -23,9 +25,11 @@ import {
   notifyJobStarted,
   notifyJobCompleted,
   notifyJobCanceled,
+  checkIsDiscordBooster,
 } from "./discordNotifier.js";
 
 const NISMARA_GUILD_ID = process.env.NISMARA_GUILD_ID || "863959415702028318";
+const WEB_URL = (process.env.WEB_URL || "https://transport.nismara.web.id").replace(/\/+$/, "");
 const SYSTEM_MANAGER_ID = "NISMARA_TRACKER_SYSTEM";
 const CANCEL_PENALTY_POINTS = 5;
 const MONGO_CHECKPOINT_BACKUP_INTERVAL_MS = 15 * 60 * 1000; // 15 minutes (only while ONGOING)
@@ -1993,25 +1997,54 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
     cost.rent = Math.round(km * rentPricePerKm);
   }
 
-  // Fuel Cost (Deduct from Garage first, buy remainder from Market)
+  // Fuel Cost (Atomic deduct from Garage first, buy remainder from Market)
   let marketFuelPricePerL = 0;
+  let fuelReport = null;
   if (fuelUsedL > 0) {
     const latestFuelPrice = await db
       .collection("fuelprices")
       .findOne({}, { sort: { timestamp: -1 } });
-    marketFuelPricePerL = latestFuelPrice?.price ?? 1.0;
+    if (latestFuelPrice?.price !== undefined && latestFuelPrice?.price !== null) {
+      marketFuelPricePerL = Number(latestFuelPrice.price);
+    } else {
+      const guildSettings = await db
+        .collection("guildsettings")
+        .findOne({ guildId: NISMARA_GUILD_ID });
+      marketFuelPricePerL = Number(guildSettings?.fuelPrice || 0.4);
+    }
 
+    let fuelFromGarage = 0;
+    let remainingGarageFuel = 0;
     let fuelRemainingNeeded = Math.round(fuelUsedL);
-    const userGarage = await db.collection("garages").findOne({
-      $or: [{ discordId }, { userId: user._id }],
-    });
 
-    if (userGarage && (userGarage.fuelStock || 0) > 0) {
-      const fuelFromGarage = Math.min(fuelRemainingNeeded, userGarage.fuelStock);
-      await db.collection("garages").updateOne(
-        { _id: userGarage._id },
-        { $inc: { fuelStock: -fuelFromGarage } }
-      );
+    const beforeGarageRes = await db.collection("garages").findOneAndUpdate(
+      {
+        $or: [{ discordId }, { userId: user._id }],
+        fuelStock: { $gt: 0 },
+      },
+      [
+        {
+          $set: {
+            fuelStock: {
+              $max: [
+                0,
+                {
+                  $subtract: [{ $ifNull: ["$fuelStock", 0] }, fuelRemainingNeeded],
+                },
+              ],
+            },
+          },
+        },
+      ],
+      { returnDocument: "before" }
+    );
+    const beforeGarage =
+      beforeGarageRes?.value !== undefined ? beforeGarageRes.value : beforeGarageRes;
+
+    if (beforeGarage && Number(beforeGarage.fuelStock || 0) > 0) {
+      const prevStock = Number(beforeGarage.fuelStock || 0);
+      fuelFromGarage = Math.min(fuelRemainingNeeded, prevStock);
+      remainingGarageFuel = Math.max(0, Math.round(prevStock - fuelFromGarage));
       fuelRemainingNeeded -= fuelFromGarage;
 
       await db.collection("fuelusagehistories").insertOne({
@@ -2024,7 +2057,16 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
       });
     }
 
-    cost.fuel = Math.round(fuelRemainingNeeded * marketFuelPricePerL);
+    const fuelBoughtFromMarket = fuelRemainingNeeded;
+    cost.fuel = Math.round(fuelBoughtFromMarket * marketFuelPricePerL);
+    fuelReport = {
+      fuelUsedL,
+      fuelFromGarage,
+      remainingGarageFuel,
+      fuelBoughtFromMarket,
+      marketFuelPricePerL,
+      fuelCost: cost.fuel,
+    };
   }
 
   // Traffic Fines Cost (`amount / 2`) — merged monotonically with Redis authoritative fines
@@ -2194,6 +2236,7 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
   const activeEvents = await db.collection("ncevents").find(eventFilter).toArray();
 
   let isActiveEvent = false;
+  let eventBoostMeta = null;
   if (activeEvents.length > 0) {
     const evaluation = evaluateNcEventForJob(activeEvents, {
       gameId,
@@ -2205,11 +2248,33 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
     });
 
     if (evaluation) {
-      const { event: matchedEvent, totalMultiplier, gradeBonusAmount: rawGradeBonus } = evaluation;
+      const {
+        event: matchedEvent,
+        baseMultiplier,
+        extraMultiplier,
+        totalMultiplier,
+        appliedGrade,
+        forfeitedByRaceMiles,
+        forfeitedGrade,
+        gradeBonusAmount: rawGradeBonus,
+      } = evaluation;
       isActiveEvent = true;
       reward.event = Math.round(rewardJob * totalMultiplier);
-      const baseEventAmount = Math.round(rewardJob * evaluation.baseMultiplier);
+      const baseEventAmount = Math.round(rewardJob * baseMultiplier);
       const gradeBonusAmount = Math.max(0, reward.event - baseEventAmount);
+      eventBoostMeta = {
+        eventId: matchedEvent._id,
+        eventName: matchedEvent.nameEvent,
+        jobCategory: matchedEvent.jobCategory || "all",
+        baseMultiplier,
+        extraMultiplier,
+        totalMultiplier,
+        appliedGrade,
+        forfeitedByRaceMiles,
+        forfeitedGrade,
+        baseEventAmount,
+        gradeBonusAmount,
+      };
 
       const partUpd = await db.collection("ncevents").updateOne(
         { _id: matchedEvent._id, "participants.discordId": discordId },
@@ -2263,7 +2328,8 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
   else if (km > 1000) distTierBonus = 200;
   else if (km > 150) distTierBonus = 100;
 
-  if (user.isBooster) {
+  const isDriverBooster = await checkIsDiscordBooster(discordId, user.isBooster);
+  if (isDriverBooster) {
     reward.booster = Math.round(rewardJob * 0.3 + distTierBonus);
   }
   if (hasNismaraPlus) {
@@ -2341,7 +2407,7 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
   xp.hardcore = reward.hardcore > 0 ? Math.round(km * 0.5) : 0;
   xp.special = isSpecialContract ? Math.round(km * 0.3) : 0;
   xp.event = isActiveEvent ? Math.round(km * 0.2) : 0;
-  xp.booster = user.isBooster ? Math.round(km * 0.2) : 0;
+  xp.booster = isDriverBooster ? Math.round(km * 0.2) : 0;
   xp.nismaraplus = hasNismaraPlus ? Math.round(km * 0.2) : 0;
   xp.total =
     xp.base +
@@ -2432,7 +2498,21 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
     isSpecialContract ? `Special Contract Job #${jobId}` : `Standard Job #${jobId}`
   );
   pushHistory(reward.hardcore, "earn", `Hardcore mode bonus - Job #${jobId}`);
-  pushHistory(reward.event, "earn", `NC Boost Event bonus - Job #${jobId}`);
+  if (reward.event > 0) {
+    let eventReason = `NC Boost Event bonus - Job #${jobId}`;
+    if (eventBoostMeta) {
+      const basePct = Math.round(eventBoostMeta.baseMultiplier * 100);
+      if (eventBoostMeta.appliedGrade && eventBoostMeta.extraMultiplier > 0) {
+        const extraPct = Math.round(eventBoostMeta.extraMultiplier * 100);
+        eventReason = `NC Boost Event (+${basePct}% Base + ${extraPct}% Grade ${eventBoostMeta.appliedGrade}) - Job #${jobId}`;
+      } else if (eventBoostMeta.forfeitedByRaceMiles) {
+        eventReason = `NC Boost Event (+${basePct}% Base, Extra Grade ${eventBoostMeta.forfeitedGrade} hangus: Race Miles) - Job #${jobId}`;
+      } else {
+        eventReason = `NC Boost Event (+${basePct}%) - Job #${jobId}`;
+      }
+    }
+    pushHistory(reward.event, "earn", eventReason);
+  }
   pushHistory(
     reward.userBoost,
     "earn",
@@ -2661,12 +2741,49 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
     }
   );
 
+  // Invalidate NextAuth Website session cache & Companion /me cache so XP/Level/NC/Fuel reflect immediately
+  await Promise.all([
+    deleteCacheKeys([`session:profile:${String(user._id)}`, `session:profile:${discordId}`]),
+    invalidateDriverMeCache(String(user._id)),
+  ]).catch(() => {});
+
   // Recalculate Driving Score (Silvia Opsi B Hybrid parity)
   let drivingScore = null;
   try {
     drivingScore = await recalculateAndSaveDrivingScore(db, discordId);
   } catch (dsErr) {
     console.error("[Driving Score Error]:", dsErr.message);
+  }
+
+  // Award Season Pass (Nismara Pass) XP via Website internal endpoint
+  let seasonPass = null;
+  const nismaraSecretApi = String(process.env.NISMARA_SECRET_API || "").trim();
+  if (xp.total > 0 && nismaraSecretApi) {
+    try {
+      const passRes = await fetch(`${WEB_URL}/api/season-pass/add-xp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-bot-secret": nismaraSecretApi,
+        },
+        body: JSON.stringify({
+          discordId,
+          xpAmount: xp.total,
+          reason: `Job #${jobId} (${km} km)`,
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (passRes.ok) {
+        const passData = await passRes.json().catch(() => null);
+        if (passData?.success && passData?.data) {
+          seasonPass = passData.data;
+        }
+      } else {
+        console.warn(`[Season Pass] HTTP ${passRes.status} while awarding XP for Job #${jobId}`);
+      }
+    } catch (spErr) {
+      console.error("[Season Pass Error]:", spErr.message);
+    }
   }
 
   console.log(
@@ -2723,6 +2840,9 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
     drivingScore,
     totalPointsBefore,
     currentPenaltyPoints,
+    fuelReport,
+    eventBoostMeta,
+    seasonPass,
     completedAt: evalDate,
   }).catch((err) => console.error("[Discord Notify Complete Error]:", err.message));
 
