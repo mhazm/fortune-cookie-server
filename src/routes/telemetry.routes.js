@@ -12,6 +12,36 @@ import {
 } from "../config/redis.js";
 import { resolveLocationLabel, getCitiesByGame } from "../utils/cityLocator.js";
 import { evaluateServerLiveSpeedSample } from "../services/jobProcessor.js";
+import { resolveHaulMpServerName } from "../services/haulmpServerResolver.js";
+
+function sanitizeServerName(serverType, rawServerName) {
+  const typeLower = String(serverType || "").trim().toLowerCase();
+  let name = String(rawServerName || "").trim();
+  if (!name) return null;
+
+  // Strip raw socket IP/port suffixes like " [12.34.56.78:9999]"
+  name = name.replace(/\s*\[\d{1,3}(?:\.\d{1,3}){3}:\d+(?:,\s*[^\]]+)?\]\s*$/i, "").trim();
+  // Strip TruckersMP log prefixes like "Connected to Simulation 1"
+  name = name.replace(/^(?:connected|connecting)\s+to\s+/i, "").trim();
+
+  if (!name) return null;
+  const lower = name.toLowerCase();
+
+  // Never repeat the platform name or generic fallback descriptions
+  if (
+    lower === typeLower ||
+    lower === "haulmp" ||
+    lower === "truckersmp" ||
+    lower === "singleplayer" ||
+    lower === "offline / standard career" ||
+    lower === "official convoy multiplayer" ||
+    lower === "truckersmp server"
+  ) {
+    return null;
+  }
+
+  return name;
+}
 
 const router = express.Router();
 
@@ -112,7 +142,16 @@ router.post("/telemetry/live", authTracker, async (req, res) => {
       rawCat === "coach" ? "coach" : rawCat === "car" ? "car" : "truck";
     const jobId = body.jobId ? String(body.jobId).trim() : "";
     const serverType = String(body.serverType || "Singleplayer").trim() || "Singleplayer";
-    const serverName = body.serverName ? String(body.serverName).trim() : null;
+    let serverName = sanitizeServerName(serverType, body.serverName);
+    if (!serverName && serverType.toLowerCase().includes("haulmp")) {
+      serverName = await resolveHaulMpServerName({
+        discordId,
+        driverName: user.name || "",
+        x,
+        z,
+        speed,
+      });
+    }
     const sourceCity = body.sourceCity ? String(body.sourceCity).trim() : "";
     const destinationCity = body.destinationCity ? String(body.destinationCity).trim() : "";
     const cargoName = body.cargoName ? String(body.cargoName).trim() : "";
