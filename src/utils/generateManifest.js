@@ -28,6 +28,7 @@ export async function buildJobInvoice({
   companyLogoUrl = null,
   penaltyDetails = {},
   rentShareRate = 0,
+  drivingScoreMeta = null,
 }) {
   const isCoach = isCoachJob(job);
   const jobId = String(job.jobId || job.id || "0");
@@ -354,9 +355,28 @@ export async function buildJobInvoice({
 
       const earningRows = [];
       if (reward.base > 0) earningRows.push(["Base Reward", `${reward.base} N¢`]);
-      if (reward.special > 0) earningRows.push(["Special Contract", `${reward.special} N¢`]);
+      if (reward.special > 0) earningRows.push(["Special Contract (2x)", `${reward.special} N¢`]);
+      if (reward.specialDrivingScore > 0) {
+        const scMeta = drivingScoreMeta?.specialContractMeta;
+        const scTag = scMeta?.appliedGrade
+          ? ` (Grade ${scMeta.appliedGrade} +${Math.round((scMeta.extraMultiplier || 0) * 100)}%)`
+          : "";
+        earningRows.push([`Driving Score Kontrak${scTag}`, `${reward.specialDrivingScore} N¢`]);
+      }
       if (reward.hardcore > 0) earningRows.push(["Hardcore Bonus", `${reward.hardcore} N¢`]);
-      if (reward.event > 0) earningRows.push(["Event Boost", `${reward.event} N¢`]);
+      if (reward.event > 0) {
+        const evMeta = drivingScoreMeta?.eventBoostMeta;
+        const basePct = evMeta ? Math.round((evMeta.baseMultiplier || 0) * 100) : 0;
+        const evTag = basePct > 0 ? ` (+${basePct}%)` : "";
+        earningRows.push([`Event Boost${evTag}`, `${reward.event} N¢`]);
+      }
+      if (reward.eventDrivingScore > 0) {
+        const evMeta = drivingScoreMeta?.eventBoostMeta;
+        const evTag = evMeta?.appliedGrade
+          ? ` (Grade ${evMeta.appliedGrade} +${Math.round((evMeta.extraMultiplier || 0) * 100)}%)`
+          : "";
+        earningRows.push([`Driving Score Event${evTag}`, `${reward.eventDrivingScore} N¢`]);
+      }
       if (reward.userBoost > 0) earningRows.push(["Personal NC Boost", `${reward.userBoost} N¢`]);
       if (reward.truckersmp > 0) earningRows.push(["TruckersMP Driver", `${reward.truckersmp} N¢`]);
       if (reward.haulmp > 0) earningRows.push(["HaulMP Driver", `${reward.haulmp} N¢`]);

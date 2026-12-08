@@ -607,6 +607,7 @@ export async function notifyJobCompleted(
     totalPointsBefore = 0,
     currentPenaltyPoints = 0,
     fuelReport = null,
+    specialContractMeta = null,
     eventBoostMeta = null,
     seasonPass = null,
     completedAt,
@@ -629,16 +630,43 @@ export async function notifyJobCompleted(
   if (settings?.channelLog) {
     const ncField = [];
     if (reward.base > 0) ncField.push({ name: "🪙 Base NC Earned", value: `+${reward.base} N¢`, inline: true });
-    if (reward.special > 0) ncField.push({ name: "⭐ Special Contract NC Earned", value: `+${reward.special} N¢`, inline: true });
+    if (reward.special > 0) {
+      let scVal = `+${reward.special} N¢ (2x)`;
+      if (specialContractMeta?.forfeitedByRaceMiles) {
+        scVal += ` • Grade ${specialContractMeta.forfeitedGrade} hangus: Race Miles`;
+      }
+      ncField.push({ name: "⭐ Special Contract NC Earned", value: scVal, inline: true });
+    }
+    if (reward.specialDrivingScore > 0) {
+      const scGradeTag = specialContractMeta?.appliedGrade
+        ? ` (Grade ${specialContractMeta.appliedGrade} +${Math.round((specialContractMeta.extraMultiplier || 0) * 100)}%)`
+        : "";
+      ncField.push({
+        name: "🏅 Bonus Driving Score Kontrak",
+        value: `+${reward.specialDrivingScore} N¢${scGradeTag}`,
+        inline: true,
+      });
+    }
     if (reward.hardcore > 0) ncField.push({ name: "🔥 Hardcore Bonus Earned", value: `+${reward.hardcore} N¢`, inline: true });
     if (reward.event > 0) {
       let eventLogVal = `+${reward.event} N¢`;
-      if (eventBoostMeta?.appliedGrade && eventBoostMeta.extraMultiplier > 0) {
-        eventLogVal += ` (+${Math.round(eventBoostMeta.baseMultiplier * 100)}% Base + ${Math.round(eventBoostMeta.extraMultiplier * 100)}% Grade ${eventBoostMeta.appliedGrade})`;
-      } else if (eventBoostMeta?.forfeitedByRaceMiles) {
-        eventLogVal += ` (+${Math.round(eventBoostMeta.baseMultiplier * 100)}% Base • Grade ${eventBoostMeta.forfeitedGrade} hangus: Race Miles)`;
+      if (eventBoostMeta?.baseMultiplier > 0) {
+        eventLogVal += ` (+${Math.round(eventBoostMeta.baseMultiplier * 100)}%)`;
+      }
+      if (eventBoostMeta?.forfeitedByRaceMiles) {
+        eventLogVal += ` • Grade ${eventBoostMeta.forfeitedGrade} hangus: Race Miles`;
       }
       ncField.push({ name: "🎉 Event NC Boost Earned", value: eventLogVal, inline: true });
+    }
+    if (reward.eventDrivingScore > 0) {
+      const evGradeTag = eventBoostMeta?.appliedGrade
+        ? ` (Grade ${eventBoostMeta.appliedGrade} +${Math.round((eventBoostMeta.extraMultiplier || 0) * 100)}%)`
+        : "";
+      ncField.push({
+        name: "🏅 Bonus Driving Score Event",
+        value: `+${reward.eventDrivingScore} N¢${evGradeTag}`,
+        inline: true,
+      });
     }
     if (reward.userBoost > 0) ncField.push({ name: "🚀 Personal NC Boost", value: `+${reward.userBoost} N¢`, inline: true });
     if (reward.booster > 0) ncField.push({ name: "💎 Server Booster Bonus Earned", value: `+${reward.booster} N¢`, inline: true });
@@ -681,18 +709,39 @@ export async function notifyJobCompleted(
   // Earnings Breakdown
   const rewardLines = [];
   if (reward.base > 0) rewardLines.push(`• Base NC: \`+${formatNumId(reward.base)} N¢\``);
-  if (reward.special > 0) rewardLines.push(`• Special Contract: \`+${formatNumId(reward.special)} N¢\``);
+  if (reward.special > 0) {
+    let scSuffix = " (2x)";
+    if (specialContractMeta?.forfeitedByRaceMiles) {
+      scSuffix += ` *(Bonus Grade ${specialContractMeta.forfeitedGrade} tidak aktif: Race Miles)*`;
+    }
+    rewardLines.push(`• Special Contract${scSuffix}: \`+${formatNumId(reward.special)} N¢\``);
+  }
+  if (reward.specialDrivingScore > 0) {
+    const scGradeTag = specialContractMeta?.appliedGrade
+      ? ` (Grade ${specialContractMeta.appliedGrade} +${Math.round((specialContractMeta.extraMultiplier || 0) * 100)}%)`
+      : "";
+    rewardLines.push(
+      `• Bonus Driving Score Kontrak${scGradeTag}: \`+${formatNumId(reward.specialDrivingScore)} N¢\``
+    );
+  }
   if (reward.hardcore > 0) rewardLines.push(`• Hardcore Bonus: \`+${formatNumId(reward.hardcore)} N¢\``);
   if (reward.event > 0) {
     let eventSuffix = "";
-    if (eventBoostMeta?.appliedGrade && eventBoostMeta.extraMultiplier > 0) {
-      const basePct = Math.round(eventBoostMeta.baseMultiplier * 100);
-      const extraPct = Math.round(eventBoostMeta.extraMultiplier * 100);
-      eventSuffix = ` (+${basePct}% + ${extraPct}% Grade ${eventBoostMeta.appliedGrade})`;
-    } else if (eventBoostMeta?.forfeitedByRaceMiles) {
-      eventSuffix = ` (Extra Grade ${eventBoostMeta.forfeitedGrade} tidak aktif: Race Miles)`;
+    if (eventBoostMeta?.baseMultiplier > 0) {
+      eventSuffix = ` (+${Math.round(eventBoostMeta.baseMultiplier * 100)}%)`;
+    }
+    if (eventBoostMeta?.forfeitedByRaceMiles) {
+      eventSuffix += ` *(Bonus Grade ${eventBoostMeta.forfeitedGrade} tidak aktif: Race Miles)*`;
     }
     rewardLines.push(`• Event Boost${eventSuffix}: \`+${formatNumId(reward.event)} N¢\``);
+  }
+  if (reward.eventDrivingScore > 0) {
+    const evGradeTag = eventBoostMeta?.appliedGrade
+      ? ` (Grade ${eventBoostMeta.appliedGrade} +${Math.round((eventBoostMeta.extraMultiplier || 0) * 100)}%)`
+      : "";
+    rewardLines.push(
+      `• Bonus Driving Score Event${evGradeTag}: \`+${formatNumId(reward.eventDrivingScore)} N¢\``
+    );
   }
   if (reward.userBoost > 0) {
     const multStr = userBoostMultiplier ? ` (x${userBoostMultiplier})` : "";
@@ -854,6 +903,10 @@ export async function notifyJobCompleted(
         finesEvents,
       },
       rentShareRate,
+      drivingScoreMeta: {
+        specialContractMeta,
+        eventBoostMeta,
+      },
     });
     attachment = {
       buffer: pdfRes.buffer,

@@ -19,13 +19,17 @@ import {
   computePunctuality,
   matchesCoachContract,
 } from "../utils/coachHelper.js";
-import { evaluateNcEventForJob } from "../utils/ncEventHelper.js";
+import {
+  evaluateNcEventForJob,
+  isRealMilesStatsType,
+} from "../utils/ncEventHelper.js";
 import { recalculateAndSaveDrivingScore } from "../utils/drivingScore.js";
 import {
   notifyJobStarted,
   notifyJobCompleted,
   notifyJobCanceled,
   checkIsDiscordBooster,
+  sendUserDM,
 } from "./discordNotifier.js";
 
 const NISMARA_GUILD_ID = process.env.NISMARA_GUILD_ID || "863959415702028318";
@@ -1142,6 +1146,20 @@ export async function processJobStart(db, user, payload) {
 
   if (existingOngoing) {
     const existingIsCoach = existingOngoing.jobCategory === "coach";
+    const existingIsTrucky = existingOngoing.tracker !== "Nismara";
+    const normStr = (v) => String(v || "").trim().toLowerCase();
+    const sameRouteCities =
+      normStr(existingOngoing.sourceCity) === normStr(sourceCity) &&
+      normStr(existingOngoing.destinationCity) === normStr(destinationCity) &&
+      normStr(sourceCity).length > 0;
+    const startedAgeMs = Math.abs(
+      Date.now() - new Date(existingOngoing.startedAt || existingOngoing.createdAt || 0).getTime()
+    );
+    const samePlannedDist =
+      plannedDistanceKm > 0 &&
+      Number(existingOngoing.plannedDistanceKm || 0) > 0 &&
+      Math.abs(Number(existingOngoing.plannedDistanceKm) - plannedDistanceKm) <= 10;
+
     let isSameOngoing = false;
 
     if (isCoach && existingIsCoach) {
@@ -1156,20 +1174,45 @@ export async function processJobStart(db, user, payload) {
           ? existingOngoing.stops.length
           : 0;
         isSameOngoing =
-          existingOngoing.marketType === marketType &&
-          existingOngoing.sourceCity === sourceCity &&
-          existingOngoing.destinationCity === destinationCity &&
-          existingStopsLen === stops.length &&
-          Number(existingOngoing.totalPassengers || 0) === totalPassengers;
+          sameRouteCities &&
+          ((existingOngoing.marketType === marketType &&
+            existingStopsLen === stops.length &&
+            Number(existingOngoing.totalPassengers || 0) === totalPassengers) ||
+            (existingIsTrucky && startedAgeMs <= 30 * 60 * 1000));
       }
     } else if (!isCoach && !existingIsCoach) {
       isSameOngoing =
-        existingOngoing.sourceCity === sourceCity &&
-        existingOngoing.destinationCity === destinationCity &&
-        existingOngoing.cargoId === cargoId;
+        (sameRouteCities && normStr(existingOngoing.cargoId) === normStr(cargoId)) ||
+        // Combo Nismara + Trucky: Trucky created the jobId a few seconds earlier (cargoId/encoding may differ)
+        (existingIsTrucky &&
+          startedAgeMs <= 30 * 60 * 1000 &&
+          (sameRouteCities || samePlannedDist));
     }
 
     if (isSameOngoing) {
+      // If Trucky created this ONGOING job first, adopt its jobId under Nismara Companion
+      // so Silvia yields on completion (zero double payout, zero false cancel penalty).
+      const adoptSet = {};
+      if (existingIsTrucky) {
+        adoptSet.tracker = "Nismara";
+        adoptSet.adoptedFromTrucky = true;
+      }
+      if (clientJobUuid && !existingOngoing.clientJobUuid) {
+        adoptSet.clientJobUuid = clientJobUuid;
+      }
+      if (Object.keys(adoptSet).length > 0) {
+        adoptSet.updatedAt = new Date();
+        await db.collection("jobhistories").updateOne(
+          { _id: existingOngoing._id },
+          { $set: adoptSet }
+        );
+        if (existingIsTrucky) {
+          console.log(
+            `[Job Start] Adopted Trucky ONGOING Job #${existingOngoing.jobId} under Nismara Companion for driver ${discordId}`
+          );
+        }
+      }
+
       const redisCp = await getJobCheckpointState(existingOngoing.jobId);
       const mergedResumeCp = redisCp
         ? mergeCheckpointMonotonic(
@@ -1829,8 +1872,10 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
   const reward = {
     base: 0,
     special: 0,
+    specialDrivingScore: 0,
     hardcore: 0,
     event: 0,
+    eventDrivingScore: 0,
     userBoost: 0,
     booster: 0,
     nismaraplus: 0,
@@ -1931,16 +1976,39 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
       cost.rent = Math.round(km * rentPricePerKm);
     } else if (usedFleet.status === "active") {
       // Wear D1 (Silvia parity): Tires 80k, Brakes 105k, Engine 180k, Transmission 240k km (100%)
+      // + Storing Unit v1.7.0 parity: persist `lastLocation` on active owned fleet after completion
       const engineWearAdd = (km / 180000) * 100;
       const tiresWearAdd = (km / 80000) * 100;
       const transWearAdd = (km / 240000) * 100;
       const brakesWearAdd = (km / 105000) * 100;
+
+      const destCityName = driverJob.destinationCity
+        ? String(driverJob.destinationCity).trim()
+        : null;
+      const destCityId = payload.destinationCityId
+        ? String(payload.destinationCityId).trim().toLowerCase()
+        : null;
+      const locationUpdate =
+        destCityName && destCityName !== "Unknown"
+          ? {
+              lastLocation: {
+                cityName: destCityName,
+                cityInGameId: destCityId,
+                country: null,
+                dlc: null,
+                jobId: String(jobId),
+                updatedAt: evalDate,
+                source: "job_completed",
+              },
+            }
+          : {};
 
       await db.collection("fleets").findOneAndUpdate(
         { _id: usedFleet._id, status: "active" },
         [
           {
             $set: {
+              ...locationUpdate,
               odometer: { $add: [{ $ifNull: ["$odometer", 0] }, km] },
               "wear.unfix_engine": {
                 $min: [100, { $add: [{ $ifNull: ["$wear.unfix_engine", 0] }, engineWearAdd] }],
@@ -2150,36 +2218,91 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
   const rewardKm = Math.round(km * 0.2);
   const rewardJob = Math.round(rewardKm + cargoRevenue);
 
+  const scCategoryFilter = isCoach
+    ? { contractCategory: "coach" }
+    : { $or: [{ contractCategory: "truck" }, { contractCategory: { $exists: false } }] };
+
+  const activeContractDoc = await db.collection("contracts").findOne({
+    guildId: NISMARA_GUILD_ID,
+    gameId: gameId,
+    isActive: true,
+    ...scCategoryFilter,
+  });
+
   let isSpecialContract = Boolean(driverJob.isSpecialContract);
-  if (isCoach) {
-    const activeCoachContract = await db.collection("contracts").findOne({
-      guildId: NISMARA_GUILD_ID,
-      gameId: gameId,
-      contractCategory: "coach",
-      isActive: true,
-    });
-    if (activeCoachContract) {
-      if (!isSpecialContract) {
-        const check = matchesCoachContract(
-          {
-            sourceCity: driverJob.sourceCity,
-            destinationCity: driverJob.destinationCity,
-            marketType: driverJob.marketType,
-          },
-          stops,
-          activeCoachContract
-        );
-        if (check.matched) isSpecialContract = true;
-      }
-      const minPax = Number(activeCoachContract.minPassengers || 0);
-      if (isSpecialContract && minPax > 0 && totalPassengers < minPax) {
-        isSpecialContract = false;
-      }
+  if (isCoach && activeContractDoc) {
+    if (!isSpecialContract) {
+      const check = matchesCoachContract(
+        {
+          sourceCity: driverJob.sourceCity,
+          destinationCity: driverJob.destinationCity,
+          marketType: driverJob.marketType,
+        },
+        stops,
+        activeContractDoc
+      );
+      if (check.matched) isSpecialContract = true;
+    }
+    const minPax = Number(activeContractDoc.minPassengers || 0);
+    if (isSpecialContract && minPax > 0 && totalPassengers < minPax) {
+      isSpecialContract = false;
     }
   }
 
+  let specialContractMeta = null;
   if (isSpecialContract) {
-    reward.special = Math.round(rewardJob * 2);
+    // Silvia v1.5.1 + v1.6.1 parity: Special Contract 2x + separated Driving Score Grade A/S bonus
+    const dsBonus = activeContractDoc?.drivingScoreBonus || {};
+    const bonusEnabled = dsBonus.enabled !== undefined ? Boolean(dsBonus.enabled) : true;
+    const requireRealMiles =
+      dsBonus.requireRealMiles !== undefined ? Boolean(dsBonus.requireRealMiles) : true;
+    const gradeABonus = Math.max(0, Number(dsBonus.gradeABonus ?? 0.1));
+    const gradeSBonus = Math.max(0, Number(dsBonus.gradeSBonus ?? 0.2));
+
+    const isRealMiles = isRealMilesStatsType(statsType);
+    const isRankedActive = user.drivingScore?.status === "active";
+    const driverGrade = isRankedActive
+      ? String(user.drivingScore?.grade || "").toUpperCase()
+      : null;
+
+    let extraMultiplier = 0;
+    let appliedGrade = null;
+    let forfeitedByRaceMiles = false;
+    let forfeitedGrade = null;
+
+    const potentialBonus =
+      driverGrade === "S" ? gradeSBonus : driverGrade === "A" ? gradeABonus : 0;
+
+    if (bonusEnabled && potentialBonus > 0) {
+      if (requireRealMiles && !isRealMiles) {
+        forfeitedByRaceMiles = true;
+        forfeitedGrade = driverGrade;
+      } else {
+        extraMultiplier = potentialBonus;
+        appliedGrade = driverGrade;
+      }
+    }
+
+    const baseMultiplier = 2;
+    const totalMultiplier = Number((baseMultiplier + extraMultiplier).toFixed(4));
+    const baseSpecialAmount = Math.round(rewardJob * baseMultiplier);
+    const totalSpecialAmount = Math.round(rewardJob * totalMultiplier);
+    const gradeBonusAmount = Math.max(0, totalSpecialAmount - baseSpecialAmount);
+
+    reward.special = baseSpecialAmount;
+    reward.specialDrivingScore = gradeBonusAmount;
+    specialContractMeta = {
+      contractName: activeContractDoc?.contractName || null,
+      baseMultiplier,
+      extraMultiplier,
+      totalMultiplier,
+      appliedGrade,
+      forfeitedByRaceMiles,
+      forfeitedGrade,
+      baseSpecialAmount,
+      gradeBonusAmount,
+    };
+
     await db.collection("specialcontracthistories").insertOne({
       guildId: NISMARA_GUILD_ID,
       driverId: discordId,
@@ -2189,7 +2312,7 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
       destination: isCoach ? driverJob.destinationCity : driverJob.destinationCompany,
       source: isCoach ? driverJob.sourceCity : driverJob.sourceCompany,
       distanceKm: km,
-      ncEarned: reward.special,
+      ncEarned: totalSpecialAmount,
       revenue: Number(payload.inGameRevenue || 0),
       cargoName: isCoach ? driverJob.marketType : driverJob.cargoName,
       cargoMass: isCoach ? 0 : driverJob.cargoMass,
@@ -2259,9 +2382,11 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
         gradeBonusAmount: rawGradeBonus,
       } = evaluation;
       isActiveEvent = true;
-      reward.event = Math.round(rewardJob * totalMultiplier);
       const baseEventAmount = Math.round(rewardJob * baseMultiplier);
-      const gradeBonusAmount = Math.max(0, reward.event - baseEventAmount);
+      const totalEventAmount = Math.round(rewardJob * totalMultiplier);
+      const gradeBonusAmount = Math.max(0, totalEventAmount - baseEventAmount);
+      reward.event = baseEventAmount;
+      reward.eventDrivingScore = gradeBonusAmount;
       eventBoostMeta = {
         eventId: matchedEvent._id,
         eventName: matchedEvent.nameEvent,
@@ -2280,7 +2405,7 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
         { _id: matchedEvent._id, "participants.discordId": discordId },
         {
           $inc: {
-            "participants.$.totalEarned": reward.event,
+            "participants.$.totalEarned": totalEventAmount,
             "participants.$.jobsCount": 1,
             "participants.$.gradeBonusEarned": gradeBonusAmount,
           },
@@ -2293,7 +2418,7 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
             $push: {
               participants: {
                 discordId,
-                totalEarned: reward.event,
+                totalEarned: totalEventAmount,
                 jobsCount: 1,
                 gradeBonusEarned: gradeBonusAmount,
                 joinedAt: now,
@@ -2352,8 +2477,10 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
   const subTotal = Math.round(
     reward.base +
       reward.special +
+      (reward.specialDrivingScore || 0) +
       reward.hardcore +
       reward.event +
+      (reward.eventDrivingScore || 0) +
       reward.userBoost +
       reward.truckersmp +
       reward.haulmp
@@ -2492,26 +2619,49 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
     }
   };
 
-  pushHistory(
-    isSpecialContract ? reward.special : reward.base,
-    "earn",
-    isSpecialContract ? `Special Contract Job #${jobId}` : `Standard Job #${jobId}`
-  );
+  if (reward.base > 0 || reward.special > 0) {
+    let primaryReason = `Standard Job #${jobId}`;
+    if (isSpecialContract) {
+      if (specialContractMeta?.forfeitedByRaceMiles) {
+        primaryReason = `Special Contract (2x, Bonus Driving Score Grade ${specialContractMeta.forfeitedGrade} tidak aktif: Race Miles) - Job #${jobId}`;
+      } else {
+        primaryReason = `Special Contract (2x) - Job #${jobId}`;
+      }
+    }
+    pushHistory(isSpecialContract ? reward.special : reward.base, "earn", primaryReason);
+  }
+  if (reward.specialDrivingScore > 0) {
+    const scGrade = specialContractMeta?.appliedGrade || "";
+    const scExtraPct = Math.round((specialContractMeta?.extraMultiplier || 0) * 100);
+    const scGradeLabel = scGrade ? `Grade ${scGrade} (+${scExtraPct}%) ` : "";
+    pushHistory(
+      reward.specialDrivingScore,
+      "earn",
+      `Bonus Driving Score ${scGradeLabel}Special Contract - Job #${jobId}`
+    );
+  }
   pushHistory(reward.hardcore, "earn", `Hardcore mode bonus - Job #${jobId}`);
   if (reward.event > 0) {
     let eventReason = `NC Boost Event bonus - Job #${jobId}`;
     if (eventBoostMeta) {
       const basePct = Math.round(eventBoostMeta.baseMultiplier * 100);
-      if (eventBoostMeta.appliedGrade && eventBoostMeta.extraMultiplier > 0) {
-        const extraPct = Math.round(eventBoostMeta.extraMultiplier * 100);
-        eventReason = `NC Boost Event (+${basePct}% Base + ${extraPct}% Grade ${eventBoostMeta.appliedGrade}) - Job #${jobId}`;
-      } else if (eventBoostMeta.forfeitedByRaceMiles) {
-        eventReason = `NC Boost Event (+${basePct}% Base, Extra Grade ${eventBoostMeta.forfeitedGrade} hangus: Race Miles) - Job #${jobId}`;
+      if (eventBoostMeta.forfeitedByRaceMiles) {
+        eventReason = `NC Boost Event (+${basePct}%, Bonus Driving Score Grade ${eventBoostMeta.forfeitedGrade} tidak aktif: Race Miles) - Job #${jobId}`;
       } else {
         eventReason = `NC Boost Event (+${basePct}%) - Job #${jobId}`;
       }
     }
     pushHistory(reward.event, "earn", eventReason);
+  }
+  if (reward.eventDrivingScore > 0) {
+    const evGrade = eventBoostMeta?.appliedGrade || "";
+    const evExtraPct = Math.round((eventBoostMeta?.extraMultiplier || 0) * 100);
+    const evGradeLabel = evGrade ? `Grade ${evGrade} (+${evExtraPct}%) ` : "";
+    pushHistory(
+      reward.eventDrivingScore,
+      "earn",
+      `Bonus Driving Score ${evGradeLabel}NC Boost Event - Job #${jobId}`
+    );
   }
   pushHistory(
     reward.userBoost,
@@ -2585,6 +2735,12 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
         })
       : { uploaded: false, routePathUrl: null, pointsCount: 0 };
 
+  const finalVehicleBrand =
+    String(payload.vehicleBrand || driverJob.vehicle?.brand || "").trim() || "Unknown";
+  const finalVehicleModel =
+    String(payload.vehicleModel || driverJob.vehicle?.model || "").trim() ||
+    (isCoach ? "Coach" : jobCategory === "car" ? "Car" : "Truck");
+
   await db.collection("jobhistories").updateOne(
     { _id: driverJob._id },
     {
@@ -2596,6 +2752,10 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
         gameMode: gameMode,
         statsType: statsType,
         jobCategory: jobCategory,
+        vehicle: {
+          brand: finalVehicleBrand,
+          model: finalVehicleModel,
+        },
         totalPassengers: totalPassengers,
         stops: stops,
         ...(isCoach
@@ -2648,6 +2808,22 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
         rentShareRate: rentShareRate,
         marketFuelPricePerL: marketFuelPricePerL,
         nc: reward,
+        drivingScoreBonusMeta: {
+          specialGrade: specialContractMeta?.appliedGrade || null,
+          specialPercent: specialContractMeta?.extraMultiplier
+            ? Math.round(specialContractMeta.extraMultiplier * 100)
+            : 0,
+          specialForfeitedGrade: specialContractMeta?.forfeitedByRaceMiles
+            ? specialContractMeta.forfeitedGrade || null
+            : null,
+          eventGrade: eventBoostMeta?.appliedGrade || null,
+          eventPercent: eventBoostMeta?.extraMultiplier
+            ? Math.round(eventBoostMeta.extraMultiplier * 100)
+            : 0,
+          eventForfeitedGrade: eventBoostMeta?.forfeitedByRaceMiles
+            ? eventBoostMeta.forfeitedGrade || null
+            : null,
+        },
         ncCost: cost,
         tax: {
           rate: taxRate,
@@ -2670,14 +2846,17 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
   await deleteJobCheckpointState(jobId);
   await deleteLiveSpeedMonitorState(jobId);
 
-  // Update Special Contract progress if applicable (separated by contractCategory like Silvia)
+  // Update Special Contract progress if applicable (Silvia v1.6.1 fair leaderboard parity:
+  // use pure Special Contract NC = Base 2x + Driving Score Contract Bonus, excluding Nismara+/Booster/Hardcore/Event)
   if (isSpecialContract) {
     const categoryFilter = isCoach
       ? { contractCategory: "coach" }
       : { $or: [{ contractCategory: "truck" }, { contractCategory: { $exists: false } }] };
+    const contractFairNc =
+      Number(reward.special || 0) + Number(reward.specialDrivingScore || 0);
     const incPayload = {
       completedContracts: 1,
-      totalNCEarned: reward.total,
+      totalNCEarned: contractFairNc,
       totalDistance: km,
       totalMass: isCoach ? 0 : driverJob.cargoMass || 0,
       totalPassengers: isCoach ? totalPassengers : 0,
@@ -2698,7 +2877,7 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
         {
           $inc: {
             "contributors.$.jobs": 1,
-            "contributors.$.totalNC": reward.total,
+            "contributors.$.totalNC": contractFairNc,
             "contributors.$.totalDistance": km,
             "contributors.$.totalMass": isCoach ? 0 : driverJob.cargoMass || 0,
             "contributors.$.totalPassengers": isCoach ? totalPassengers : 0,
@@ -2713,7 +2892,7 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
               contributors: {
                 driverId: discordId,
                 jobs: 1,
-                totalNC: reward.total,
+                totalNC: contractFairNc,
                 totalDistance: km,
                 totalMass: isCoach ? 0 : driverJob.cargoMass || 0,
                 totalPassengers: isCoach ? totalPassengers : 0,
@@ -2786,6 +2965,31 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
     }
   }
 
+  // Storing Unit DM Reminder (Silvia v1.7.0 parity, non-blocking):
+  // if this jobId is linked to an in-transit Storing Unit maintenance order, DM the assigned crew
+  try {
+    const storingOrder = await db.collection("fleetmaintenanceorders").findOne({
+      $or: [
+        { "storing.truckyJobId": String(jobId) },
+        { "storing.jobId": String(jobId) },
+      ],
+      status: "storing_in_transit",
+    });
+    if (storingOrder?.storing?.claimedByDiscordId) {
+      const crewDiscordId = String(storingOrder.storing.claimedByDiscordId);
+      const spk = storingOrder.storing.spkNumber || String(storingOrder._id);
+      const dest = storingOrder.storing.dispatchToCity || driverJob.destinationCity || "-";
+      await sendUserDM(crewDiscordId, {
+        content:
+          `Pengiriman Storing **${spk}** (Job \`#${jobId}\` tujuan **${dest}**) telah selesai!\n` +
+          `Silakan buka Portal Divisi Storing Unit untuk menekan tombol **Konfirmasi Sudah Sampai**, mencairkan upah Anda, dan memulai pengerjaan servis armada:\n` +
+          `${WEB_URL}/dashboard/storing`,
+      }).catch(() => {});
+    }
+  } catch (storingErr) {
+    console.error("[Storing Unit DM Reminder Error]:", storingErr.message);
+  }
+
   console.log(
     `[Job Complete] Job #${jobId} (${jobCategory}) COMPLETED by ${user.name} (${discordId}) | ${km} km | Mode: ${gameMode} | Stats: ${statsType} | Net Revenue: ${rewardTotal} NC | XP: +${xp.total} | Hardcore: ${hcEval.isEligible ? "YES (+" + hcEval.hardcorePoints + " HP)" : "NO"}`
   );
@@ -2816,8 +3020,8 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
     averageSpeedKmh,
     statsType,
     lateDelivery: Boolean(payload.isLate),
-    vehicleBrand: driverJob.vehicle?.brand || "",
-    vehicleModel: driverJob.vehicle?.model || "",
+    vehicleBrand: finalVehicleBrand,
+    vehicleModel: finalVehicleModel,
     fleetNumber: fleetDataObj.fleet_number || "",
     vehicleDamagePct: vehicleDmg,
     trailerDamagePct: effTrailerDmg,
@@ -2841,6 +3045,7 @@ async function finalizeDriverJob(db, user, driverJob, payload, options = {}) {
     totalPointsBefore,
     currentPenaltyPoints,
     fuelReport,
+    specialContractMeta,
     eventBoostMeta,
     seasonPass,
     completedAt: evalDate,
@@ -3273,6 +3478,7 @@ export async function processOfflineJobSync(db, user, payload, token) {
       {
         $set: {
           status: "processing",
+          tracker: "Nismara",
           lockId,
           lockedAt: now,
           clientJobUuid,
@@ -3281,6 +3487,81 @@ export async function processOfflineJobSync(db, user, payload, token) {
       { returnDocument: "after" }
     );
     driverJob = existingLockByJobId?.value || existingLockByJobId;
+  }
+
+  // 4b. Combo Nismara + Trucky offline safety:
+  //     - If Trucky already COMPLETED this exact trip while Nismara was offline, avoid double payout.
+  //     - If Trucky has an ONGOING doc for the same route/time, adopt it instead of inserting a duplicate.
+  if (!driverJob) {
+    const windowStart = new Date(startedAtDate.getTime() - 30 * 60 * 1000);
+    const windowEnd = new Date(startedAtDate.getTime() + 30 * 60 * 1000);
+    const normCity = (v) => String(v || "").trim().toLowerCase();
+
+    const truckyCandidates = await db
+      .collection("jobhistories")
+      .find({
+        guildId: NISMARA_GUILD_ID,
+        driverId: discordId,
+        gameId,
+        tracker: { $ne: "Nismara" },
+        startedAt: { $gte: windowStart, $lte: windowEnd },
+      })
+      .sort({ startedAt: -1 })
+      .limit(5)
+      .toArray();
+
+    const matchedTrucky = truckyCandidates.find(
+      (c) =>
+        normCity(c.sourceCity) === normCity(sourceCity) &&
+        normCity(c.destinationCity) === normCity(destinationCity)
+    );
+
+    if (matchedTrucky && matchedTrucky.jobStatus === "COMPLETED") {
+      console.log(
+        `[Offline Sync] Skipping duplicate: Trucky already COMPLETED Job #${matchedTrucky.jobId} for driver ${discordId}`
+      );
+      return {
+        synced: true,
+        alreadySynced: true,
+        offlineSynced: true,
+        jobId: String(matchedTrucky.jobId),
+        clientJobUuid,
+        jobStatus: "COMPLETED",
+        canceled: false,
+        revenue: Number(matchedTrucky.revenue || 0),
+      };
+    }
+
+    if (matchedTrucky && matchedTrucky.jobStatus === "ONGOING") {
+      const adoptedRes = await db.collection("jobhistories").findOneAndUpdate(
+        {
+          _id: matchedTrucky._id,
+          jobStatus: "ONGOING",
+          $or: [
+            { status: "ongoing" },
+            { status: "failed" },
+            { status: "processing", lockedAt: { $lt: lockExpiry } },
+          ],
+        },
+        {
+          $set: {
+            status: "processing",
+            tracker: "Nismara",
+            adoptedFromTrucky: true,
+            lockId,
+            lockedAt: now,
+            clientJobUuid,
+          },
+        },
+        { returnDocument: "after" }
+      );
+      driverJob = adoptedRes?.value || adoptedRes;
+      if (driverJob) {
+        console.log(
+          `[Offline Sync] Adopted Trucky ONGOING Job #${driverJob.jobId} under Nismara Companion for driver ${discordId}`
+        );
+      }
+    }
   }
 
   // 5. If 100% offline from Start to Finish, create the locked jobhistories document atomically
