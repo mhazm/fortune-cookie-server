@@ -137,6 +137,8 @@ export function resolveLocationLabel(gameId, x, z, routeContext = {}) {
   const sourceCity = String(routeContext?.sourceCity || "").trim();
   const destinationCity = String(routeContext?.destinationCity || "").trim();
   const mapId = String(routeContext?.mapId || "").trim().toLowerCase();
+  const mapName = String(routeContext?.mapName || "").trim();
+  const mapDisplay = mapName || gameShort;
 
   // Custom-Map Guard:
   // 1) Explicit non-vanilla mapId (e.g. "indonesia", "jrr", "icm"), OR
@@ -177,8 +179,8 @@ export function resolveLocationLabel(gameId, x, z, routeContext = {}) {
       nearestCountry: "",
       distanceMeters: null,
       isCustomMap: true,
-      locationLabel: `Driving in ${gameShort}`,
-      lastLocation: gameShort,
+      locationLabel: `Driving in ${mapDisplay}`,
+      lastLocation: mapDisplay,
     };
   }
 

@@ -70,6 +70,31 @@ function sanitizeMapId(raw, gameId) {
   return cleaned || fallback;
 }
 
+// Maps that have a rendered livemap canvas. Anything else still shows up as
+// an online driver, but only as presence text (e.g. a map mod).
+const SUPPORTED_LIVE_MAP_IDS = new Set(
+  String(process.env.SUPPORTED_LIVE_MAP_IDS || "ets2,ats")
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean)
+);
+
+function sanitizeMapLabel(raw, fallback) {
+  const cleaned = String(raw || "")
+    .replace(/[\u0000-\u001F\u007F]/g, "")
+    .trim()
+    .slice(0, 64);
+  return cleaned || fallback;
+}
+
+function resolveDriverMapId(packet) {
+  return packet?.mapId || (String(packet?.gameId) === "2" ? "ats" : "ets2");
+}
+
+function isSupportedLiveMap(mapId) {
+  return SUPPORTED_LIVE_MAP_IDS.has(String(mapId || "").toLowerCase());
+}
+
 function formatPresenceResponse(discordId, live, lastPresence) {
   const id = String(discordId || "");
   if (live) {
@@ -87,6 +112,9 @@ function formatPresenceResponse(discordId, live, lastPresence) {
       game: formatGameFullName(live.gameId),
       serverType,
       serverName: live.serverName || null,
+      mapId: live.mapId || null,
+      mapName: live.mapName || null,
+      isSupportedMap: live.isSupportedMap !== false,
       nearestCity: live.nearestCity || null,
       locationLabel,
       lastLocation,
@@ -107,6 +135,9 @@ function formatPresenceResponse(discordId, live, lastPresence) {
     game: lastPresence?.game || null,
     serverType: lastPresence?.serverType || null,
     serverName: lastPresence?.serverName || null,
+    mapId: lastPresence?.mapId || null,
+    mapName: lastPresence?.mapName || null,
+    isSupportedMap: lastPresence?.isSupportedMap ?? null,
     nearestCity: lastPresence?.nearestCity || null,
     locationLabel: lastPresence?.lastLocation ? `Last Location: ${lastPresence.lastLocation}` : null,
     lastLocation: lastPresence?.lastLocation || null,
@@ -170,7 +201,17 @@ router.post("/telemetry/live", authTracker, async (req, res) => {
     const remainingDistanceKm = Number(body.remainingDistanceKm || 0);
 
     const mapId = sanitizeMapId(body.mapId, gameId);
-    const loc = resolveLocationLabel(gameId, x, z, { sourceCity, destinationCity, mapId });
+    const mapName = sanitizeMapLabel(
+      body.mapName,
+      mapId === "ats" ? "ATS" : mapId === "ets2" ? "ETS2" : mapId
+    );
+    const isSupportedMap = isSupportedLiveMap(mapId);
+    const loc = resolveLocationLabel(gameId, x, z, {
+      sourceCity,
+      destinationCity,
+      mapId,
+      mapName,
+    });
 
     const jobSummary =
       jobId || (sourceCity && destinationCity)
@@ -195,6 +236,8 @@ router.post("/telemetry/live", authTracker, async (req, res) => {
       gameId,
       game: formatGameFullName(gameId),
       mapId,
+      mapName,
+      isSupportedMap,
       fleetNumber: body.fleetNumber || null,
       jobCategory,
       vehicleType:
@@ -243,6 +286,9 @@ router.post("/telemetry/live", authTracker, async (req, res) => {
         game: formatGameFullName(gameId),
         serverType,
         serverName,
+        mapId,
+        mapName,
+        isSupportedMap,
         nearestCity: loc.nearestCity || prevPresence?.nearestCity || null,
         locationLabel: loc.locationLabel,
         lastLocation: bestLastLocation,
@@ -423,7 +469,7 @@ router.get("/telemetry/live-map", async (req, res) => {
     // stay accurate even when the client requests only one map.
     const mapCounts = {};
     for (const d of activeDrivers) {
-      const driverMapId = d.mapId || (String(d.gameId) === "2" ? "ats" : "ets2");
+      const driverMapId = resolveDriverMapId(d);
       mapCounts[driverMapId] = (mapCounts[driverMapId] || 0) + 1;
     }
 
@@ -431,11 +477,15 @@ router.get("/telemetry/live-map", async (req, res) => {
       activeDrivers = activeDrivers.filter((d) => String(d.gameId) === filterGameId);
     }
 
+    // Drivers on maps without a livemap canvas (map mods) are still online.
+    // Return them separately so the web drawer can list them without a marker.
+    let offMap = [];
     if (rawMapId) {
-      activeDrivers = activeDrivers.filter((d) => {
-        const driverMapId = d.mapId || (String(d.gameId) === "2" ? "ats" : "ets2");
-        return driverMapId === rawMapId;
+      offMap = activeDrivers.filter((d) => {
+        const driverMapId = resolveDriverMapId(d);
+        return driverMapId !== rawMapId && !isSupportedLiveMap(driverMapId);
       });
+      activeDrivers = activeDrivers.filter((d) => resolveDriverMapId(d) === rawMapId);
     }
 
     // 1-2s edge/browser cache: the payload is already ~3s old from the sender,
@@ -448,6 +498,7 @@ router.get("/telemetry/live-map", async (req, res) => {
       serverTime: new Date().toISOString(),
       count: activeDrivers.length,
       mapCounts,
+      offMap,
       data: activeDrivers,
     });
   } catch (err) {
