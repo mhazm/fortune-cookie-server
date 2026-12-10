@@ -21,10 +21,19 @@ function sanitizeServerName(serverType, rawServerName) {
 
   // Strip raw socket IP/port suffixes like " [12.34.56.78:9999]"
   name = name.replace(/\s*\[\d{1,3}(?:\.\d{1,3}){3}:\d+(?:,\s*[^\]]+)?\]\s*$/i, "").trim();
-  // Strip TruckersMP log prefixes like "Connected to Simulation 1"
+  // Strip any leading bracket tags like "[Global] [11:35:38] "
+  name = name.replace(/^(?:\[[^\]]+\]\s*)+/, "").trim();
+  // Strip TruckersMP log prefixes like "Connecting to Simulation 1 server..."
   name = name.replace(/^(?:connected|connecting)\s+to\s+/i, "").trim();
+  // Strip trailing " server..." or trailing dots
+  name = name.replace(/\s+server(?:\.{1,3})?$/i, "").replace(/\.{1,3}$/, "").trim();
 
   if (!name) return null;
+  // Reject bare IP:port endpoints (e.g. "51.210.228.154:42703")
+  if (/^\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?$/.test(name)) {
+    return null;
+  }
+
   const lower = name.toLowerCase();
 
   // Never repeat the platform name or generic fallback descriptions
@@ -32,6 +41,8 @@ function sanitizeServerName(serverType, rawServerName) {
     lower === typeLower ||
     lower === "haulmp" ||
     lower === "truckersmp" ||
+    lower === "a truckersmp" ||
+    lower === "truckersmp network" ||
     lower === "singleplayer" ||
     lower === "offline / standard career" ||
     lower === "official convoy multiplayer" ||
@@ -370,10 +381,25 @@ router.get("/telemetry/cities", (req, res) => {
   });
 });
 
+// Collapse simultaneous live-map reads from multiple viewers into a single
+// Redis pipeline per second. PM2 runs a single instance, so an in-process cache
+// is enough; Redis remains the source of truth and keeps the per-driver TTLs.
+let liveSnapshotCache = { at: 0, drivers: [] };
+async function getLiveSnapshotCached() {
+  const now = Date.now();
+  if (now - liveSnapshotCache.at < 1000) {
+    return liveSnapshotCache.drivers;
+  }
+  const drivers = await getAllLiveTelemetry();
+  liveSnapshotCache = { at: now, drivers };
+  return drivers;
+}
+
 /**
  * GET /api/tracker/telemetry/live-map
  * Retrieves all currently active drivers for nismara-logistics web live map.
  * Supports optional filtering by `?gameId=1|2` and/or `?mapId=ets2|ats|<mod>`.
+ * Public, read-only snapshot: safe to cache for a couple of seconds at the edge.
  */
 router.get("/telemetry/live-map", async (req, res) => {
   try {
@@ -391,7 +417,15 @@ router.get("/telemetry/live-map", async (req, res) => {
       .replace(/[^a-z0-9_-]/g, "")
       .slice(0, 32);
 
-    let activeDrivers = await getAllLiveTelemetry();
+    let activeDrivers = await getLiveSnapshotCached();
+
+    // Count drivers per map BEFORE filtering so the web map switcher badges
+    // stay accurate even when the client requests only one map.
+    const mapCounts = {};
+    for (const d of activeDrivers) {
+      const driverMapId = d.mapId || (String(d.gameId) === "2" ? "ats" : "ets2");
+      mapCounts[driverMapId] = (mapCounts[driverMapId] || 0) + 1;
+    }
 
     if (filterGameId) {
       activeDrivers = activeDrivers.filter((d) => String(d.gameId) === filterGameId);
@@ -404,10 +438,16 @@ router.get("/telemetry/live-map", async (req, res) => {
       });
     }
 
+    // 1-2s edge/browser cache: the payload is already ~3s old from the sender,
+    // so this absorbs bursts of viewers without a noticeable freshness cost.
+    res.setHeader("Cache-Control", "public, max-age=1, stale-while-revalidate=2");
+    res.setHeader("CDN-Cache-Control", "max-age=2");
+    res.setHeader("Cloudflare-CDN-Cache-Control", "max-age=2");
     return res.json({
       success: true,
       serverTime: new Date().toISOString(),
       count: activeDrivers.length,
+      mapCounts,
       data: activeDrivers,
     });
   } catch (err) {
